@@ -1,0 +1,235 @@
+"""Berlin tech-spec sheet (one A4 landscape PDF page) and outline SVG.
+
+usage (stand-alone):
+  spec_sheet.py front.jpg outline.jpg out.pdf out.svg [--legal "extra notice text" ...] [--title "..."]
+
+Layout follows the Berlin supplier-item tech spec template:
+  top left   : Berlin logo + product description (static for now: "Product description")
+  top right  : BERLINPACKAGING.COM / 1.800.2.BERLIN + QR code (links to berlinpackaging.com)
+  middle     : the extracted front view, fitted into a framed area
+  right      : attribute table (RETAIL PRODUCT ID header + rows; static placeholder values for now)
+  bottom     : Berlin's standard confidentiality notice, then any legal text extracted from the
+               supplier PDF
+The placeholder texts are in TITLE / FIELDS below, so they can later be filled from other data
+(make_sheet takes them as arguments).
+"""
+import argparse, io, os, re
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pymupdf as fitz
+
+HERE = Path(__file__).parent
+LOGO = HERE / "assets" / "berlin_logo.png"
+
+TITLE = "Product description"
+BERLIN_NOTICE = ("This document contains confidential and proprietary information of Berlin Packaging L.L.C. and "
+                 "its suppliers, is provided solely for evaluating and purchasing products from Berlin, and may not "
+                 "be copied, used for any other purpose, or disclosed to any third party without Berlin's prior "
+                 "written consent.")
+HEADER_ROW = ("RETAIL PRODUCT ID", "-")
+FIELDS = [("Style", "-"), ("Normalized Fill Volume", "-"), ("Neck Finish Style", "-"),
+          ("Neck Finish Shorthand", "-"), ("Packing Schema", "-"), ("Material /Material 2", "-"),
+          ("Primary Color", "-"), ("Tamper Evident Capable", "-"), ("CRSF Type", "-"),
+          ("Ratchet Present", "-"), ("Handle Present", "-"), ("Graduations Present", "-"),
+          ("Pinch Grip", "-"), ("Double Walled", "-"), ("UN Solid Base Rating", "-"),
+          ("UN Liquid Base Rating", "-")]
+QR_URL = "https://www.berlinpackaging.com"
+
+RED = (0xE2 / 255, 0x1A / 255, 0x22 / 255)
+DARK = (0x23 / 255, 0x1F / 255, 0x20 / 255)
+GREY_LINE = (0.851, 0.851, 0.851)
+ROW_FILL = (0.98, 0.98, 0.98)
+HEAD_FILL = (0.961, 0.961, 0.961)
+
+
+def qr_png(url):
+    import qrcode
+    q = qrcode.QRCode(border=0, box_size=10, error_correction=qrcode.constants.ERROR_CORRECT_M)
+    q.add_data(url); q.make(fit=True)
+    img = q.make_image(fill_color="#E21A22", back_color="white")
+    buf = io.BytesIO(); img.save(buf, "PNG"); return buf.getvalue()
+
+
+def fit_text(page, rect, text, font, size, color, align=0, min_size=4.0, lineheight=1.2):
+    """Write text into rect, shrinking the font until it fits."""
+    s = size
+    while s >= min_size:
+        # measure on a scratch page first so nothing is drawn twice
+        scratch = fitz.open().new_page(width=page.rect.width, height=page.rect.height)
+        if scratch.insert_textbox(rect, text, fontname=font, fontsize=s, align=align, lineheight=lineheight) >= 0:
+            page.insert_textbox(rect, text, fontname=font, fontsize=s, color=color, align=align, lineheight=lineheight)
+            return s
+        s -= 0.25
+    page.insert_textbox(rect, text, fontname=font, fontsize=min_size, color=color, align=align, lineheight=lineheight)
+    return min_size
+
+
+# company suffixes / codes: written this way, and their full stop never ends a sentence
+FIXED = {"LLC": "LLC", "L.L.C": "L.L.C", "INC": "Inc", "LTD": "Ltd", "CORP": "Corp", "CO": "Co", "PLC": "PLC",
+         "GMBH": "GmbH", "AG": "AG", "SA": "SA", "S.A": "S.A", "SAS": "SAS", "SPA": "SpA", "S.P.A": "S.p.A",
+         "BV": "BV", "B.V": "B.V", "NV": "NV", "USA": "USA", "U.S.A": "U.S.A", "US": "US", "U.S": "U.S",
+         "UK": "UK", "EU": "EU", "PRC": "PRC", "IP": "IP"}
+
+CONTINUE = {"and", "or", "is", "are", "was", "were", "to", "of", "in", "for", "with", "has", "have", "may",
+            "shall", "and/or", "its", "which", "that", "who", "nor", "but", "will", "be", "as", "by", "on", "at"}
+
+def sentence_case(text, names=()):
+    """ALL-CAPS legal text -> sentence case for the spec sheet. Text that is not mostly upper case
+    is left as printed. Company suffixes and country codes (LLC, Inc, Corp, USA ...), words with
+    digits, dotted initialisms (N.E.W.) and the supplier name keep their form."""
+    letters = [c for c in text if c.isalpha()]
+    if not letters or sum(c.isupper() for c in letters) / len(letters) < 0.8: return text
+    out, start = [], True
+    for tok in re.split(r"(\s+)", text):
+        if not tok or tok.isspace(): out.append(tok); continue
+        m = re.match(r"^([(\[\"']*)(.*?)([)\]\"',;:.!?]*)$", tok)
+        pre, core, post = m.group(1), m.group(2), m.group(3)
+        key = core.upper().rstrip(".")
+        fixed = key in FIXED
+        if fixed: w = FIXED[key] + core[len(key):]
+        elif any(ch.isdigit() for ch in core) or re.fullmatch(r"(?:[A-Za-z]\.){2,}[A-Za-z]?", core): w = core
+        else:
+            w = core.lower()
+            # after "LLC." / "Corp." a new sentence starts unless the sentence clearly goes on
+            if start is True or (start == "suffix" and w not in CONTINUE): w = w[:1].upper() + w[1:]
+        out.append(pre + w + post)
+        start = "suffix" if fixed and "." in (post + core[-1:]) else bool(re.search(r"[.!?]", post))
+    s = "".join(out)
+    for n in names:                                   # supplier names as written in the mapping
+        if n and len(n) > 2: s = re.sub(re.escape(n), n, s, flags=re.I)
+    return s
+
+def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_ROW, fields=FIELDS, qr_url=QR_URL,
+               names=()):
+    doc = fitz.open()
+    W, H = fitz.paper_size("a4-l")                     # 842 x 595 pt
+    p = doc.new_page(width=W, height=H)
+    M = 30                                             # page margin
+    TABLE_W = 190
+    top, frame_bottom = 62, 532
+    tx0 = W - M - TABLE_W                              # table left
+    fx0, fx1 = M, tx0 - 10                             # drawing frame
+
+    # --- header: logo + description
+    if LOGO.exists():
+        p.insert_image(fitz.Rect(M - 4, 14, M + 50, 58), filename=str(LOGO), keep_proportion=True)
+    fit_text(p, fitz.Rect(M + 60, 26, tx0 - 20, 58), title, "helv", 9.6, DARK)
+
+    # --- top right: web / phone + QR
+    qr = fitz.Rect(W - M - 26, 22, W - M, 48)
+    p.insert_image(qr, stream=qr_png(qr_url))
+    for txt, y in (("BERLINPACKAGING.COM", 31), ("1.800.2.BERLIN", 42)):     # right-aligned to the QR
+        tl = fitz.get_text_length(txt, fontname="hebo", fontsize=7)
+        p.insert_text((qr.x0 - 6 - tl, y), txt, fontname="hebo", fontsize=7, color=RED)
+
+    # --- drawing frame + front view
+    frame = fitz.Rect(fx0, top, fx1, frame_bottom)
+    p.draw_rect(frame, color=GREY_LINE, width=1.5, radius=0.01)
+    if front_jpg and os.path.exists(front_jpg):
+        im = cv2.imread(str(front_jpg)); h, w = im.shape[:2]
+        box = frame + (18, 18, -18, -18)
+        s = min(box.width / w, box.height / h)
+        dw, dh = w * s, h * s
+        r = fitz.Rect(box.x0 + (box.width - dw) / 2, box.y0 + (box.height - dh) / 2,
+                      box.x0 + (box.width + dw) / 2, box.y0 + (box.height + dh) / 2)
+        p.insert_image(r, filename=str(front_jpg))
+
+    # --- attribute table
+    rows = [header] + list(fields)
+    head_h = 32
+    row_h = (frame_bottom - top - head_h) / max(len(FIELDS), len(rows) - 1)   # short tables keep the design's row height
+    hr = fitz.Rect(tx0, top, W - M, top + head_h)
+    p.draw_rect(hr, color=GREY_LINE, fill=HEAD_FILL, width=1.5)
+    p.draw_rect(fitz.Rect(tx0, top + head_h, W - M, frame_bottom), color=GREY_LINE, width=0.75)
+    lab_x, val_x = tx0 + 9, tx0 + 104
+    p.insert_textbox(fitz.Rect(lab_x, hr.y0 + 11, val_x - 4, hr.y1), header[0], fontname="hebo", fontsize=8, color=DARK)
+    p.insert_textbox(fitz.Rect(val_x, hr.y0 + 11, W - M - 6, hr.y1), header[1], fontname="hebo", fontsize=8, color=DARK)
+    for i, (k, v) in enumerate(fields):
+        y0 = top + head_h + i * row_h
+        if i % 2 == 1:
+            p.draw_rect(fitz.Rect(tx0 + 0.4, y0, W - M - 0.4, y0 + row_h), color=None, fill=ROW_FILL)
+        cell_y = y0 + (row_h - 9) / 2
+        fit_text(p, fitz.Rect(lab_x, cell_y - (4 if len(str(k)) > 24 else 0), val_x - 4, y0 + row_h), str(k),
+                 "helv", 7, (0, 0, 0), min_size=5)                 # labels now come from configuration
+        fit_text(p, fitz.Rect(val_x, cell_y - (4 if len(str(v)) > 22 else 0), W - M - 6, y0 + row_h), str(v),
+                 "helv", 7, (0, 0, 0), min_size=5)
+
+    # --- legal text at the bottom
+    extra = [sentence_case(t.strip(), names) for t in legal_texts if t and t.strip()]   # ALL CAPS -> sentence case
+    text = " ".join([BERLIN_NOTICE] + extra)            # supplier notices continue on the same line
+    fit_text(p, fitz.Rect(M, frame_bottom + 6, W - M, H - 10), text, "helv", 6, (0, 0, 0), min_size=3.5, lineheight=1.15)
+
+    doc.set_metadata({"title": title, "creator": "front_view_pipeline"})
+    doc.save(out_pdf, garbage=3, deflate=True)
+    return out_pdf
+
+
+SVG_SIZE = 1000      # longest side of every outline SVG, in SVG units
+SVG_STROKE = 4.0     # line thickness, the same for every file (0.4% of the longest side)
+
+SVG_PX_PER_MM = float(os.environ.get("SVG_PX_PER_MM", "100"))   # real-size SVG: pixels per millimetre
+SVG_STROKE_MM = float(os.environ.get("SVG_STROKE_MM", "0.5"))   # line thickness on a real-size SVG
+
+def outline_svg(outline_jpg, out_svg, stroke=SVG_STROKE, size=SVG_SIZE, size_mm=None, info=None):
+    """Outline image -> vector SVG path (no fill, black stroke), standardised:
+    - the path follows the CENTRE of the drawn outline line, scaled so the shape's longest side is
+      `size` units, with the same `stroke` thickness in every file;
+    - the canvas is cropped to the shape: only half a line width around it, no side margins.
+    Separate parts drawn apart (e.g. a dip tube) are kept as extra paths.
+    size_mm=(width_mm, height_mm): real-size canvas instead, SVG_PX_PER_MM pixels per mm
+    (width = width_mm*100, height = height_mm*100 by default); the shape fills it exactly,
+    line thickness SVG_STROKE_MM. `info` (dict) receives the mode and any shape/size mismatch."""
+    g = cv2.imread(str(outline_jpg), cv2.IMREAD_GRAYSCALE)
+    ink = (g < 128).astype(np.uint8) * 255
+    pad = cv2.copyMakeBorder(ink, 2, 2, 2, 2, cv2.BORDER_CONSTANT, 0)
+    cv2.floodFill(pad, np.zeros((pad.shape[0] + 2, pad.shape[1] + 2), np.uint8), (0, 0), 255)
+    filled = cv2.bitwise_not(pad)[2:-2, 2:-2] | ink
+    # half the drawn line width, so the path runs along the line's centre
+    dist = cv2.distanceTransform((ink > 0).astype(np.uint8), cv2.DIST_L2, 3)
+    lw = 2 * float(np.percentile(dist[dist > 0], 90)) if (dist > 0).any() else 0
+    if lw >= 2:
+        k = max(1, int(round(lw / 2)))
+        er = cv2.erode(filled, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1)))
+        if er.any(): filled = er          # an open line would vanish: then keep its outer edge
+    cnts, _ = cv2.findContours(filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts: return None
+    big = max(cv2.contourArea(c) for c in cnts)
+    cnts = [cv2.approxPolyDP(c, 1.0, True).reshape(-1, 2).astype(float) for c in cnts if cv2.contourArea(c) >= 0.01 * big]
+    allp = np.vstack(cnts)
+    x0, y0 = allp.min(0); x1, y1 = allp.max(0)
+    bw, bh = max(x1 - x0, 1), max(y1 - y0, 1)
+    if size_mm and all(v and v > 0 for v in size_mm):
+        stroke = SVG_STROKE_MM * SVG_PX_PER_MM
+        W, H = size_mm[0] * SVG_PX_PER_MM, size_mm[1] * SVG_PX_PER_MM
+        sx, sy = (W - stroke) / bw, (H - stroke) / bh       # outline edges land on the real width/height
+        if info is not None:
+            info["svg_size"] = f"{size_mm[0]:g} x {size_mm[1]:g} mm -> {W:.0f} x {H:.0f} px"
+            diff = abs((bw / bh) / (size_mm[0] / size_mm[1]) - 1)
+            if diff > 0.10: info["svg_shape_mismatch"] = f"drawing width/height differs {diff:.0%} from entity mm"
+    else:
+        sx = sy = size / max(bw, bh)
+        W, H = bw * sx + stroke, bh * sy + stroke
+        if info is not None: info["svg_size"] = f"generic ({W:.0f} x {H:.0f})"
+    m = stroke / 2
+    paths = []
+    for c in cnts:
+        q = (c - [x0, y0]) * [sx, sy] + m
+        d = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in q) + " Z"
+        paths.append(f'<path d="{d}" fill="none" stroke="#000" stroke-width="{stroke:g}" '
+                     f'stroke-linejoin="round" stroke-linecap="round"/>')
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W:.1f} {H:.1f}" width="{W:.1f}" height="{H:.1f}">\n'
+           + "\n".join(paths) + "\n</svg>\n")
+    Path(out_svg).write_text(svg)
+    return out_svg
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("front"); ap.add_argument("outline"); ap.add_argument("pdf"); ap.add_argument("svg")
+    ap.add_argument("--legal", nargs="*", default=[]); ap.add_argument("--title", default=TITLE)
+    a = ap.parse_args()
+    make_sheet(a.front, a.pdf, a.legal, a.title)
+    outline_svg(a.outline, a.svg)
+    print("ok")

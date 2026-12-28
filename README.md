@@ -1,0 +1,328 @@
+# Front View + Outline pipeline (Claude API), version 2, 18 Dec 2026
+
+Turns packaging spec PDFs (bottles, jars, jugs, tubes, caps, closures, pumps, sprayers, pails)
+into three JPGs each:
+- `Front Views/<name> - Front View.jpg`: the front view with its dimensions only
+- `Outlines/<name> - Outline.jpg`: the outer edge of the same view
+- `Outline Review/<name> - Compare.jpg`: both side by side, for review
+
+## Setup and run
+```
+pip install anthropic pymupdf opencv-python-headless pillow numpy openpyxl "qrcode[pil]"
+export ANTHROPIC_API_KEY=sk-ant-...
+python pipeline.py input_pdfs/ output/                       # whole folder
+python pipeline.py input_pdfs/ output/ --limit 10            # trial run on 10 files
+python pipeline.py input_pdfs/ output/ --reuse old_out1/ old_out2/   # reuse earlier results
+```
+`output/report.jsonl` logs every decision (page, crop box, box checks, reviews, outline method,
+trace points). Files marked `needs_human` failed their checks and should be looked at.
+`output/_check/` holds the red outline overlays Claude checked.
+
+## How the work is split
+| Step | Done by | File |
+|---|---|---|
+| 0. Duplicate / earlier result? (same drawing, other timestamp or supplier prefix) | code | `pipeline.py: base_name, find_previous` |
+| 1. Page (1, else 2, else 3), view, crop box, rotation, options | Claude, on a page image with a grid in PDF points | `pick_crop` |
+| 2. Second look at the drawn box (catches grid misreads) | Claude | `check_box` |
+| 3. Crop, remove titles/callouts/leaders/red markers, edge cleanup, vector outline | code | `make2.py` |
+| 4. Remove sheet-border lines | code | `deframe.py`, `deframe_one.py` |
+| 5. Review the Front View: cut off? lost values? orientation? leftovers? | Claude, on a grid in % of the image | `review_front` |
+| 6. Apply fixes: widen box, keep all text, rotate, white-outs, leader lines, colour removal, darken | code | `make2.py`, `postfix.py` |
+| 7. Outline: vector, else automatic from pixels with a Claude ROI, else Claude trace (half + mirror for symmetric parts) | code + Claude | `rasteroutline.py`, `trace.py`, `plan_outline` |
+| 8. Check the outline overlay, retry with feedback | Claude | `check_trace` |
+| 9. Compare image | code | `compare.py` |
+
+## What is new in version 2 (learned on the New set batches)
+- **Closures:** the front view is the upright cross-section. Phoenix sheets: drawing on page 2,
+  bottom-right section; Aptar tube tops: Section A-A on page 1. Closures always keep all text
+  (`--keepall`), otherwise labels like "E (@ midpoint)" disappear.
+- **Box check:** the crop box is drawn on the page and checked again before cropping. Grid labels
+  sit just right of their line; misreading them made boxes 10-20% off.
+- **Lost values:** arrows with no value now trigger a rebuild that keeps all text, instead of
+  deleting the arrow.
+- **Image-space fixes** (`postfix.py`): white-out rectangles and thick lines in image fractions
+  (leader lines that end at nothing, "Seal Surface" callouts, pieces of 3D renders), coloured
+  watermark removal, darkening faint scans, re-trim.
+- **Automatic raster outline** with a Claude-chosen ROI before falling back to tracing.
+- **Mirrored tracing** for symmetric parts: Claude gives the right half and the centre line.
+- **Duplicates and reuse:** same drawing with another timestamp, " (1)" or a supplier prefix
+  (e.g. `Containers_Cans_Beverage Cans_4767-0103C`) is copied instead of processed again.
+- **Compare image** for every file, including vector outlines; very wide caps are scaled to
+  8000 px so they can be viewed.
+
+## Known limits
+- Watermarks that cross the part's own lines (e.g. "CONFIDENTIAL") are lightened, not removed.
+- Values that are cut off in the PDF itself stay cut off.
+- The raster outline can miss thin necks; the overlay check sends those to tracing.
+- Tested: all code steps, and the full flow with mocked Claude answers. The real Claude calls
+  have not been run here (no API key in this workspace). Test on 10-20 PDFs (`--limit`) against
+  the approved folders before a full run.
+
+## Cost
+About 6-10 Claude calls per PDF (more for hard files). Images dominate the input. The rules are
+a cached system prompt. For hundreds of files the first step (crop boxes) can go through the
+Message Batches API at about half price. Check current models and prices at
+https://docs.claude.com.
+
+## Cost log (v2.2)
+Every Claude call is logged with its file name:
+- `output/cost_log.csv`: one row per call: time, file, stage (`front_view` or `outline`),
+  step (crop, box_check, review, outline, check), model, input / cache-write / cache-read /
+  output tokens, cost in US$. Appended across runs.
+- `output/cost_summary.csv`: per file for this run: front view $, outline $, total $, calls,
+  plus TOTAL and AVERAGE per file rows.
+- `report.jsonl` also carries `cost_usd` per file, and the console prints it per file.
+
+Prices are set with environment variables in US$ per million tokens (check the current price
+list for your model on https://docs.claude.com first):
+```
+export PRICE_INPUT=5
+export PRICE_OUTPUT=25
+```
+Cache writes are charged at 1.25x the input price and cache reads at 0.1x. Files that were
+copied as duplicates or reused cost $0. Compare the totals with the Usage page in the Claude
+Console after a run.
+
+## Legal language extraction (v2.5)
+```
+python pipeline.py input_pdfs/ output/ --legal-only      # only legal language, no images
+python pipeline.py input_pdfs/ output/ --legal           # images and legal language
+```
+Writes `output/Legal Language.xlsx` (one row per PDF: folder, file, supplier, legal language
+quoted as printed, type of notice, language, how it was read, notes; plus a Method tab) and
+`output/legal.jsonl`. Re-running adds to legal.jsonl; the Excel file always shows the latest
+result per file.
+
+How it works (`legal.py`):
+- Text layer read per page. Pages with no text or with cipher glyphs (non-embedded fonts) are
+  treated as scans: OCR with tesseract in 4 orientations as a hint (install tesseract for this;
+  without it Claude reads the image only).
+- One Claude call per PDF with the rules, the text and the page images (first 5 pages). Claude
+  can ask for up to 4 zoomed crops of small notice or name boxes; a second call re-reads them.
+- Code checks every quote against the text layer and replaces it with the exact printed span.
+  A quote that is not found word-for-word is kept and flagged in Notes.
+- Supplier names are mapped to today's legal entity with the list in `legal.py` (ACQUIRED).
+- Duplicates in the same run reuse the first file's result.
+- Cost and time are logged as stage `legal` in cost_log.csv / cost_summary.csv.
+
+## One-view guards (v2.6)
+Learned on 9-5586-PJ (Benefiber), where the crop took in the side view, bottom view and lip
+detail, and the words were drawn as line strokes:
+1. **Size check (code):** a box over 60% of the page, or one holding more than one part-sized
+   drawing, is sent back to Claude with that finding.
+2. **Crop preview:** the box check shows the page with the box AND the crop on its own, and
+   asks for exactly one view of one part (`one_view`).
+3. **Re-crop from review:** the review can report `extra_views`; the crop is redone instead of
+   blanking areas.
+4. **Stroke-text sheets** (few real words, many line paths): Claude marks callout text boxes and
+   one point on each leader line on a zoomed crop (grid in page points); they are removed from
+   the PDF itself (`--white`, `--strip`). Later review leftovers go through the same step.
+`report.jsonl` records `size_checks`, `box_checks`, `recrop`, `stroke_text` and `strip0`.
+
+## Fixes from 8oz Boston Round (v2.7)
+- `make2.py`: leader-removal probes that fall within 10 pt of a large filled shape are skipped,
+  and probes are applied one at a time. Applied together, the PDF library deleted the whole
+  bottle body (it was drawn as a white-filled shape) although no probe touched it.
+- `postfix.py --decolor`: coloured overlays (highlight circles, blue leader lines) are removed,
+  then the part's own lines are re-joined where a coloured line crossed them (bridges follow the
+  line direction; thick fills are rejected so corners don't turn into black wedges).
+- `postfix.py --darken`: faint background grids (grey above 200) are whitened before darkening;
+  CAD sheets flagged too faint now get gamma 2.5 instead of 1.6.
+- `make2.py` vector outline: coloured paths (highlight circles, blue leader lines) are left out
+  when the part itself is drawn in black/grey.
+- `pipeline.py`: the vector outline is no longer trusted blindly; Claude compares it with the
+  front view (`check_vector`), and a rejected one goes to the automatic/traced outline steps.
+
+## Fixes from the 29-file comparison (v2.9)
+- **All coordinates Claude gives are now % of the image it sees** (crop box, white boxes, box
+  corrections, strip points). In points, Claude often answered in image pixels: 13 of 29 boxes
+  were 1.3-2x the page and landed on the wrong area. Code converts % to points.
+- Size check also rejects a box that is only a sliver of the page.
+- Review field `wrong_crop`: the crop is picked again from the whole page, with the reason.
+- Review field `artwork_boxes` + `postfix.py --art`: clears decoration artwork inside the part
+  (holiday jars), keeping thin straight lines (outline, label panel).
+- `lost_values` now also drops the first crop's blanking boxes (they had hidden values).
+
+## Berlin spec sheet + outline SVG (v3.0)
+For every PDF the pipeline now also writes (turn off with `--no-sheet`):
+- `Spec Sheets/<name>.pdf`: one A4 landscape page in the Berlin tech-spec layout: logo and
+  description (top left), BERLINPACKAGING.COM / 1.800.2.BERLIN and a QR code (top right), the
+  front view in the framed middle area, the attribute table (right), and at the bottom Berlin's
+  confidentiality notice followed by any legal text found in the supplier PDF.
+- `Outline SVG/<name> - Outline.svg`: the outline as a vector path.
+Description, table values and QR link are placeholders in `spec_sheet.py` (TITLE, HEADER_ROW,
+FIELDS, QR_URL); `make_sheet()` takes them as arguments so they can be filled later.
+The legal step runs automatically when sheets are made. Needs `pip install "qrcode[pil]"`.
+The JPGs are still written: the review steps and the Compare image use them.
+Stand-alone: `python spec_sheet.py front.jpg outline.jpg out.pdf out.svg --legal "notice text"`
+
+## Fixes from Review 1.0 (v3.1)
+- `protect.py` (new): finds the part's silhouette edge. `make2.py --white` and `postfix.py`
+  (`--rects`, `--lines`, `--art`) never erase those pixels any more. Erase boxes chosen by eye
+  had cut walls, corners, necks and the sprayer nozzle (16oz gasket, AD10817A, TR343,
+  center-fill 85oz, top-handle 128oz).
+- `postfix.py --autodecolor` (always on in the pipeline): coloured marks are removed whenever the
+  part is drawn in black/grey, even if the review did not flag them (blue highlight circle on
+  16oz_br, green APPROVED stamp on 125OB2SS38L400, magenta centre line on SR-013947). Sheets
+  where the part itself is coloured are left alone.
+
+## v3.2
+- PDF annotations are no longer rendered (`annots=False` in make2.py, pipeline.py, legal.py):
+  review stamps ("APPROVED By shane..."), sticky notes and ink circles added in a PDF viewer are
+  not part of the drawing. On 125OB2SS38L400 the APPROVED stamp sat across the jar; blanking it
+  cut the jar in two.
+
+## v3.3: chat-only steps added to the code
+- Scans: `--clean auto` picks the whitening threshold from the paper colour (chat used
+  170/200/225/230 by eye; a fixed 170 erased faint pencil-grey lines).
+- White lines drawn on a dark coloured fill (navy neck-detail disks) are turned black before
+  the fill is removed, so the neck finish is kept; the fill's anti-aliased rim is cleared.
+- Output names drop a doubled ".pdf" ("x.pdf.pdf" -> "x - Front View.jpg"), as in chat.
+- Radius callouts: removed on CAD drawings, KEPT on scanned drawings (with arrows and centre
+  marks), per the user's decision of 21 Dec 2026. The review is told which kind the sheet is.
+
+## Event Hub worker (v3.4)
+`worker.py` receives Event Hub messages with a PDF URL, runs the pipeline on that one file and
+uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See `DEPLOY.md`
+(Azure Container Apps), `Dockerfile` and `requirements.txt`.
+
+## v3.5: product-photo fallback (sheets with no drawing)
+- Rules: pallet / case / packout drawings are never the part's front view.
+- When no dimensioned view is found on pages 1-3, `photo_fallback.py` lists the embedded photos
+  with a clean background (transparency mask, or plain white border). Claude picks the photo of
+  the single closed product from a numbered contact sheet (1 call, logged as front_view), and
+  says whether to mirror one half (wire handle or other one-sided bulge).
+- Front view = that photo on white. Outline = the photo mask's outer edge; checked by Claude
+  (`check_trace`); if it fails, retried mirrored from the left, then the right.
+- Always marked `needs_human` ("photo used ... front view has no dimensions"); the spec sheet
+  and SVG are still made, and the worker reports `needs_review`.
+- `--no-photo` turns the fallback off (file is then only marked for review, as before).
+- Cost: 1 call to pick the photo + 1-3 outline checks, about the same as one normal crop step.
+- Photo fallback also accepts photos on any plain single-colour background (e.g. the navy behind
+  the 3W Plastics cover), with the background fringe removed; a top-view photo is used when it
+  is the only photo of the part (lids, covers).
+- Worker: Syndigo entity events are resolved to the PDF via `rsAssetService/getasseturl`
+  (settings `SYNDIGO_USER_ID`, `SYNDIGO_AUTH_CLIENT_ID`, `SYNDIGO_AUTH_CLIENT_SECRET`); see DEPLOY.md.
+- Local full-flow runs: settings go in `.env` (copy `.env.example`); see DEPLOY.md.
+- `python worker.py --folder events_in --out local_out`: entity JSON files instead of Event Hub,
+  real Syndigo and Claude calls, results in a local folder (or Blob without `--out`).
+- Spec-sheet title: the worker takes `attrautopopulatedlongdescription` from the entity and passes
+  it to the pipeline in a sidecar `<name>.meta.json` next to the PDF (`{"description": "..."}`).
+  Without it the title stays "Product description". For local runs you can put the same sidecar
+  next to a PDF in `input_pdfs/`. Attribute name can be changed with `DESCRIPTION_ATTR`.
+- RETAIL PRODUCT ID row: from `attrberlinretailproductid` (sidecar key `retail_product_id`;
+  attribute name can be changed with `RETAIL_ID_ATTR`). Missing value -> "-".
+- Spec-sheet table rows (below RETAIL PRODUCT ID) are dynamic (worker):
+  1. entity `attrbareitemlevelhierarchy`, e.g. "Level Hierarchy>>Primary Packaging>>...>>All Other Bottles",
+     is used as is in an `exact` filter on `refattrtsclassificationpath`;
+  2. `api/entityappservice/get` for `refberlintechspecpdfconfiguration` entities whose
+     `refattrtsclassificationpath` matches (same headers/auth as getasseturl; cached 1 h per hierarchy);
+  3. one row per configuration entity, sorted by `refattrtsdisplaysequence`, label
+     `refattrtspropertydisplayname`; value: Standard -> entity attribute named in
+     `refattrtssyndioattributekey`; Combination -> `refattrtscombinationlogic` with every `[attr]`
+     replaced by that attribute's value (text outside [] kept). Multi-values joined with ", ",
+     unit added when the value has one, missing -> "-".
+  If the hierarchy or configuration is missing, no rows are drawn (only RETAIL PRODUCT ID; the
+  table area stays empty) and the result is `needs_review` with `table_warning` in result.json. Rows passed via the sidecar key `fields`.
+- Colour removal (`--decolor`/`--autodecolor`) keeps the sheet's DIMENSION colour: a hue whose
+  pixels form 6+ glyph-sized blobs (digits) is text, so blue dimensions on VPET scans stay, while
+  highlight circles, centre lines and dot patterns of other colours are still removed.
+- Combination rows: a value's unit is added only when the logic doesn't already write it right
+  after the placeholder (fixes "251.3748 mlml"); a part between separators (/ , ; |) whose
+  attributes are all empty is dropped with its static text (fixes "Terephthalate /%").
+- LOCAL TESTING: `python worker.py --ids ids.txt --out local_out` — a text file of entity ids
+  (one per line; `#` comments; optional "id type" per line, default `--type supplieritem`). Each
+  entity is fetched with `entityappservice/get` and processed like an Event Hub message. Fetched
+  JSON goes to `local_out/entities/`, a summary to `local_out/ids_summary.csv`.
+- Worker console: the pipeline's per-file cost/time line is shown, then one summary line per
+  entity and a run total. With `--out`, every Claude call is appended to `<out>/cost_log.csv`
+  and `ids_summary.csv` has cost_usd and seconds per entity. On Azure the cost is in result.json.
+- Spec sheet: supplier legal text printed in ALL CAPS is shown in sentence case (only when 80%+
+  of its letters are capitals). Company suffixes/codes (LLC, Inc, Corp, USA ...), dotted
+  initialisms (N.E.W.), words with digits and the supplier name keep their form. The Excel file
+  and legal.jsonl keep the text exactly as printed.
+- Graph-paper backgrounds (Classic Containers sheets): make2.py finds 30+ thin light-grey straight
+  stroke lines in the crop and whitens them in the image. All other paths and text are drawn to a
+  protection mask first, so dimension lines and the part are never cut where the grid crossed them.
+  (The grid sits in a reusable PDF block, so removing it from the PDF itself does not work.)
+  `grid_lines` in make2's report = how many were found.
+- Navy highlight disk around the neck (Classic Containers): an artwork box that is mostly one
+  solid colour fill is handed to colour removal instead of artwork clearing, so the neck finish
+  drawn inside the disk is kept; the review is told such a disk is a coloured mark, not artwork.
+  Dimension-colour detection now ignores dashed lines (slanted or same-size dashes), so a navy
+  dashed detail circle no longer makes navy count as a dimension colour.
+- Eraser boxes (`--strip`, automatic leader probes) that touch the part outline: a radius leader
+  ending on the bottle wall made MuPDF delete the whole wall (Vetri Speciali DOPPIO LITRO: left
+  neck-to-body wall lost via the R450/R85/R106 leaders). Part-outline paths (thick line width)
+  a probe touched and that disappeared are now drawn back from their saved geometry
+  (`part_restored` in make2's report).
+- Detail callout circles (the "A" circle around a neck finish, user decision 24 Dec 2026): found by
+  geometry (a closed chain of segments at one radius, 8-170 pt, with a single capital letter just
+  outside), whitened in the image with all other lines and text protected; the letter is removed.
+  Skipped with `--keepall`. `detail_circles` in make2's report.
+- Tilted scans: `postfix.py --deskew` (always on in the pipeline) measures the angle of long
+  near-horizontal/vertical lines; when they agree on a tilt of 0.25-8 deg, the image is rotated
+  straight with white corners (e.g. DWG00813 50ML cap, 1.44 deg). CAD drawings measure 0 and are
+  unchanged. Applied before trimming, so the raster outline made from the front view is straight too.
+- Crop reaching the sheet edge (Tecnocap 1-CT-89-003): the drawing border (one rectangle around
+  almost the whole page) is removed, with everything in the margin outside it (zone letters and
+  numbers, centring arrows). Text lines cut by the crop edge are removed (notes, title block),
+  except dimension values (short lines with a number inside the crop), labels next to them
+  ("CAP HEIGHT") and 1-3 character labels (A, B, H). Pictures cut by the crop edge (supplier logo)
+  are removed; a page scan contains the crop and is kept. Report keys: `frame_removed`,
+  `cut_text_lines`, `cut_images`.
+- Outline SVG standardised: the path follows the centre of the drawn outline, the shape is scaled
+  so its longest side is 1000 units, the stroke is 4 units in every file (`SVG_SIZE`, `SVG_STROKE`
+  in spec_sheet.py), and the canvas is cropped to the shape (half a stroke around it, no margins).
+- Delivered names (worker): `<attrberlinbuyitemid>_berlintechspec.pdf` (spec sheet) and
+  `<attrberlinbuyitemid>_berlintechspec.svg` (outline), in `output/<attrberlinbuyitemid>/`;
+  entity name instead of the id when the id is missing. Suffix setting: `OUTPUT_SUFFIX`.
+  The optional review JPGs (`UPLOAD_JPG=1`) keep their " - Front View.jpg" style names.
+- Worker also delivers the front view image: `<attrberlinbuyitemid>_berlintechspec.jpg`, next to
+  the `.pdf` and `.svg` of the same name.
+- Deliverables by entity type (worker; names unchanged, `<attrberlinbuyitemid>_berlintechspec`):
+  `supplieritem`, `solutionbuyitem` -> spec sheet `.pdf` + front view `.jpg` (pipeline run with
+  `--no-outline`: no outline Claude calls); `bareitem` -> outline `.svg` only (run with
+  `--no-sheet`: no spec sheet, no legal step, no table lookup). Other types get all three.
+  Edit `DELIVER` in worker.py to change this. New pipeline option `--no-outline`; `--no-sheet` now
+  still makes the SVG.
+- Azure Blob delivery: leave out `--out` (`python worker.py --ids ids.txt`, `--folder`, `--once`,
+  or Event Hub mode). Needs `STORAGE_CONNECTION_STR` (or `STORAGE_ACCOUNT_URL` + login) and
+  `OUTPUT_CONTAINER` in `.env`; the container must already exist (files are only put into it);
+  each upload is printed.
+  Files go to `<container>/output/<id>/`, errors to `<container>/failed/`. The cost log and
+  ids_summary.csv are still written locally, next to the ids file / in the events folder.
+- Blob access with a SAS key: either `STORAGE_CONTAINER_SAS_URL=https://<account>.blob.core.windows.net/<container>?sv=...&sig=...`
+  (container from the URL), or `STORAGE_ACCOUNT_URL` + `STORAGE_SAS_TOKEN` (the sv=...&sig=... part)
+  + `OUTPUT_CONTAINER`. The SAS needs write rights on blobs (sp includes `c`/`w`); Event Hub mode
+  also needs rights on the checkpoint container (use the account form).
+- Blob layout: delivered files go to the container ROOT (`<id>_berlintechspec.pdf/.jpg/.svg`).
+  result.json / failure JSON is not uploaded unless `RESULT_PREFIX` is set (e.g. `_results`);
+  runs from this computer keep it locally in `_results/` (next to the ids file, in the events
+  folder, or in the `--out` folder). `OUTPUT_PREFIX` can still put the files under a folder.
+- Event Hub checkpoints (`python worker.py`): `CHECKPOINT_MODE=file` (default when
+  CHECKPOINT_CONTAINER is not set) keeps progress in `eventhub_checkpoints.json` next to worker.py
+  — LOCAL TESTING ONLY; `blob` (default when CHECKPOINT_CONTAINER is set) for the server; `none`
+  keeps nothing. `START_FROM=earliest|latest` (default earliest) applies where no checkpoint exists
+  yet. `python worker.py --out local_out` reads Event Hub but writes the files locally.
+- Worker progress lines: every step prints a timestamped line (event received, entity, Syndigo
+  download link, download size, table configuration, pipeline start, delivery, Syndigo retries),
+  tagged with partition and event number in Event Hub mode (`p1 #0`).
+- Blob inbox mode (instead of Event Hub): `python worker.py --inbox` (or just `python worker.py`
+  when `INBOX_URL` is set). Watches `PDFExport/` (INBOX_PREFIX) every 30 s (INBOX_POLL_SECONDS);
+  each `.json` file = one entity, each `.avro` (Event Hub Capture) = its records' Body. After
+  processing, the file moves to `PDFExport/Archive/` (INBOX_ARCHIVE_PREFIX), or to
+  `PDFExport/Failed/` (INBOX_FAILED_PREFIX) if a message failed. `--single-pass` processes what is
+  there and stops. Settings: `INBOX_URL` = Blob service URL with SAS (+ `INBOX_CONTAINER`) or a
+  container URL with SAS; the SAS needs read, list, write/create and delete. Output files still go
+  to the output container (STORAGE_* settings) or `--out`.
+- Export file shape `{"entities": [ {...}, ... ]}` (also a plain list): every entity in the file is
+  processed (inbox .json, .avro bodies, and `--folder`); the file is archived when all succeed,
+  else moved to Failed/. Unknown shapes now report their top-level keys.
+- Naming: `bareitem` outputs use `attrbareitemididentifier` (e.g. `BA10016060_berlintechspec.svg`);
+  supplieritem / solutionbuyitem keep `attrberlinbuyitemid`; entity name when the attribute is missing.
+- Real-size SVG: when the entity has `attrmaxwidthmm` and `attrmaxheightmm`, the outline SVG is
+  width_mm*100 x height_mm*100 px (`SVG_PX_PER_MM`, default 100) and the outline touches all four
+  edges; line thickness `SVG_STROKE_MM` (default 0.5 mm = 50 px). Missing attributes -> the old
+  generic size (longest side 1000). The report shows `svg_size`, and `svg_shape_mismatch` when the
+  drawing's width/height ratio differs >10% from the entity's mm values.

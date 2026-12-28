@@ -1,0 +1,13 @@
+anthropic
+pymupdf
+opencv-python-headless
+pillow
+numpy
+openpyxl
+qrcode[pil]
+requests
+azure-eventhub
+azure-eventhub-checkpointstoreblob
+azure-storage-blob
+azure-identity
+fastavro
