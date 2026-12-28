@@ -1,0 +1,33 @@
+# --- Secrets: never upload ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Python ---
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# --- Pipeline output and run records (different on every machine) ---
+_results/
+local_out/
+*_out/
+processing_log.jsonl
+processing_report.html
+cost_log.csv
+cost_summary.csv
+eventhub_checkpoints.json
+*.log
+
+# --- Test files and downloads ---
+*.zip
+*.pdf
+
+# --- Editor / OS clutter ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
