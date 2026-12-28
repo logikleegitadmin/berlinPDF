@@ -326,3 +326,9 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   edges; line thickness `SVG_STROKE_MM` (default 0.5 mm = 50 px). Missing attributes -> the old
   generic size (longest side 1000). The report shows `svg_size`, and `svg_shape_mismatch` when the
   drawing's width/height ratio differs >10% from the entity's mm values.
+- Processing log + HTML report: every processed item adds one line to `processing_log.jsonl`
+  (item id, type, status, time per step, cost per step, total cost, generated files, error) and
+  rebuilds `processing_report.html` next to it (search, status/type filters, sortable columns).
+  Settings: `PROCESSING_LOG` (path), `REPORT_HTML` (path), `REPORT_BLOB` (e.g.
+  `reports/processing_report.html`: also upload the page to the output container).
+  `python report.py` rebuilds the page; `python report.py --serve 8080` serves it live.

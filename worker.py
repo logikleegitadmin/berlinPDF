@@ -427,7 +427,7 @@ def blob_container():
     log.info("uploading to Azure Blob: %s%s", c.url.split("?")[0], f" / {OUT_PREFIX}" if OUT_PREFIX else " (container root)")
     return c
 
-CT = {".pdf": "application/pdf", ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".json": "application/json"}
+CT = {".pdf": "application/pdf", ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".json": "application/json", ".html": "text/html; charset=utf-8"}
 
 def upload(container, path_or_bytes, blob_name):
     from azure.storage.blob import ContentSettings
@@ -442,7 +442,48 @@ def upload(container, path_or_bytes, blob_name):
 
 
 # ---------------- one message ----------------
+# ---------------- processing log + HTML report ----------------
+PROCESSING_LOG = os.environ.get("PROCESSING_LOG") or str(HERE / "processing_log.jsonl")
+REPORT_BLOB = os.environ.get("REPORT_BLOB", "").strip("/")   # e.g. reports/processing_report.html
+
+def record_processing(r, seconds, container, uploader):
+    """One line per processed item in PROCESSING_LOG, then rebuild the HTML report next to it
+    (and upload it to REPORT_BLOB in the output container when that is set)."""
+    rep = r.get("report") or {}
+    c = rep.get("cost_usd") or {}; s = rep.get("seconds") or {}
+    steps = {k: c.get(k) for k in ("front_view", "outline", "legal")}
+    row = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source": PROGRESS_TAG or None,
+        "entity_type": r.get("entity_type"), "entity_id": r.get("id"),
+        "item_id": r.get("name") or r.get("id") or "(unreadable message)",
+        "description": r.get("description"),
+        "status": r.get("status"),
+        "review_reason": rep.get("needs_human") or r.get("table_warning") if r.get("status") == "needs_review" else None,
+        "error": r.get("error"),
+        "seconds_total": round(seconds, 1),
+        "seconds_pipeline": s.get("total"),
+        "seconds_front_view": s.get("front_view"), "seconds_outline": s.get("outline"), "seconds_legal": s.get("legal"),
+        "cost_front_view": steps["front_view"], "cost_outline": steps["outline"], "cost_legal": steps["legal"],
+        "cost_total": round(sum(v for v in steps.values() if isinstance(v, (int, float))), 4) if c else None,
+        "claude_calls": c.get("calls"),
+        "files": r.get("files") or [],
+    }
+    lp = Path(PROCESSING_LOG); lp.parent.mkdir(parents=True, exist_ok=True)
+    with open(lp, "a", encoding="utf-8") as f: f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    import report
+    page = report.write_report(lp, os.environ.get("REPORT_HTML") or lp.with_name("processing_report.html"))
+    if REPORT_BLOB and container is not None and not getattr(uploader, "local", False):
+        upload(container, page.read_bytes(), REPORT_BLOB)
+
 def handle(body, container, uploader=upload):
+    t0 = time.time()
+    r = _handle(body, container, uploader)
+    try: record_processing(r, time.time() - t0, container, uploader)
+    except Exception as e: log.warning("processing log not written: %s: %s", type(e).__name__, e)
+    return r
+
+def _handle(body, container, uploader=upload):
     try:
         msg = parse_message(body)
     except Exception as e:                                   # bad message or no spec document
@@ -815,7 +856,7 @@ if __name__ == "__main__":
     ap.add_argument("--type", default="supplieritem", help="with --ids: entity type (default supplieritem)")
     a = ap.parse_args()
     # cost log on this computer: in --out, else next to the ids file / events folder (Blob mode)
-    if a.out: COST_LOG = str(Path(a.out) / "cost_log.csv")
+    if a.out: COST_LOG = str(Path(a.out) / "cost_log.csv"); PROCESSING_LOG = os.environ.get("PROCESSING_LOG") or str(Path(a.out) / "processing_log.jsonl")
     elif a.ids: COST_LOG = str(Path(a.ids).resolve().parent / "cost_log.csv")
     elif a.folder: COST_LOG = str(Path(a.folder) / "cost_log.csv")
     if not a.out and (a.ids or a.folder or a.once):          # Blob mode from this computer

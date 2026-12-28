@@ -144,3 +144,13 @@ processes them and moves each to `PDFExport/Archive/` (or `PDFExport/Failed/`).
 | optional | `INBOX_PREFIX` (PDFExport/), `INBOX_ARCHIVE_PREFIX` (PDFExport/Archive/), `INBOX_FAILED_PREFIX` (PDFExport/Failed/), `INBOX_POLL_SECONDS` (30) |
 The SAS needs read, list, write/create and delete permissions. Run one replica: files are not
 locked while processed, so two replicas could process the same file.
+
+## Processing report
+Each processed item is appended to `processing_log.jsonl` in the pipeline folder and
+`processing_report.html` is rebuilt there. To view it:
+- set `REPORT_BLOB=reports/processing_report.html` in `.env`: the page is uploaded to the output
+  container after every item; open it from the Azure portal (or with a read SAS link), or
+- run `python report.py --serve 8080` (e.g. as a second systemd service) and open
+  `http://<vm-ip>:8080/` from inside the company network (port 8080 must be allowed; no login,
+  so keep it internal).
+Add `processing_log.jsonl` and `processing_report.html` to `.gitignore`.
