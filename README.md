@@ -334,3 +334,14 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   `python report.py` rebuilds the page; `python report.py --serve 8080` serves it live.
 - Spec sheet borders: drawing frame, table outline and the line under the first (RETAIL PRODUCT ID)
   row all use one thickness, `BORDER_W` = 0.75 pt in spec_sheet.py (frame and header were 1.5 pt).
+- Claude calls time out after `CLAUDE_TIMEOUT` seconds (default 120) and are retried up to
+  `CLAUDE_RETRIES` times (default 4); the library default was 10 minutes per attempt, so one call
+  that never answered could hold a file for up to ~30 minutes.
+- OCR hint (legal step, pages with no text layer) is now capped: tesseract runs on one CPU thread
+  (`OMP_THREAD_LIMIT=1`; its multi-threading ran for 6+ minutes per rotation on the Azure VM),
+  `OCR_TIMEOUT` 45 s per rotation, `OCR_BUDGET` 120 s per page, image at most `OCR_MAX_PX` 7000 px.
+  A rotation that runs out of time is skipped; Claude still reads the page image.
+- Progress lines: while a file is processed the log shows each step with its time, e.g.
+  `Claude: reviewing the finished front view ...` / `answered in 38s ($0.019)`,
+  `front view: building the image (round 2 of 4)`, `front view: review found problems, fixing: ...`,
+  `legal text: page 1 has no text layer -> OCR hint`, `OCR done in 7s`, `spec sheet: drawing the PDF`.

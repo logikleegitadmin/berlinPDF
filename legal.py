@@ -14,7 +14,7 @@ Per PDF:
   5. Supplier names are mapped to today's legal entity (ACQUIRED below).
 Results go to legal.jsonl (one line per PDF) and are written to "Legal Language.xlsx".
 """
-import io, json, re, shutil, subprocess, tempfile
+import io, json, os, re, shutil, subprocess, tempfile, time
 from pathlib import Path
 
 import pymupdf as fitz
@@ -97,14 +97,31 @@ def looks_real(text):
     real = sum(1 for t in toks if re.search(r"[aeiouyAEIOUY]", t) and not re.search(r"(.)\1\1", t))
     return real / len(toks) > 0.6
 
+OCR_MAX_PX = int(os.environ.get("OCR_MAX_PX", "7000"))        # longest side of the OCR image
+OCR_TIMEOUT = float(os.environ.get("OCR_TIMEOUT", "45"))       # seconds per rotation
+OCR_BUDGET = float(os.environ.get("OCR_BUDGET", "120"))        # seconds for all rotations of a page
+
 def ocr(page):
+    """OCR hint for pages without a usable text layer. Only a hint (Claude reads the page image
+    too), so it is capped: 300 dpi but at most OCR_MAX_PX pixels on the longest side, one CPU
+    thread (tesseract's multi-threading is very slow on some VMs), OCR_TIMEOUT seconds per
+    rotation and OCR_BUDGET seconds per page; whatever was read by then is used."""
     if not shutil.which("tesseract"): return ""
-    pix = page.get_pixmap(dpi=300, annots=False); best = ""
+    dpi = min(300, OCR_MAX_PX / (max(page.rect.width, page.rect.height) / 72))
+    pix = page.get_pixmap(dpi=max(72, int(dpi)), annots=False); best = ""
+    env = dict(os.environ, OMP_THREAD_LIMIT=os.environ.get("OMP_THREAD_LIMIT", "1"))
+    t0 = time.time()
     with tempfile.TemporaryDirectory() as d:
         im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         for rot in (0, 90, 180, 270):
+            left = OCR_BUDGET - (time.time() - t0)
+            if left <= 5: break
             p = Path(d) / f"r{rot}.png"; im.rotate(rot, expand=True).save(p)
-            r = subprocess.run(["tesseract", str(p), "stdout", "--psm", "11"], capture_output=True, text=True)
+            try:
+                r = subprocess.run(["tesseract", str(p), "stdout", "--psm", "11"], capture_output=True,
+                                   text=True, env=env, timeout=min(OCR_TIMEOUT, left))
+            except subprocess.TimeoutExpired:
+                continue                                       # this rotation was too slow: skip it
             if len(WORD.findall(r.stdout)) > len(WORD.findall(best)): best = r.stdout
     return best
 
@@ -143,7 +160,9 @@ def extract(pdf, ask, b64, frac_grid):
         if looks_real(t):
             parts.append(f"--- PAGE {i} (text layer) ---\n{t}"); layer += "\n" + t; methods.add("Text layer")
         else:
-            o = ocr(p)
+            print(f"      [{time.strftime('%H:%M:%S')}] legal text: page {i} has no text layer -> OCR hint (max {OCR_BUDGET:.0f}s)", flush=True)
+            t_ocr = time.time(); o = ocr(p)
+            print(f"      [{time.strftime('%H:%M:%S')}] legal text: OCR done in {time.time() - t_ocr:.0f}s, {len(WORD.findall(o))} words", flush=True)
             parts.append(f"--- PAGE {i} (scan or unreadable font; OCR hint) ---\n{o or '(no OCR text)'}")
             methods.add("Scan, read by eye" if len(re.sub(r"\s", "", t)) < 200 else "Cipher font, read by eye")
     content = []

@@ -108,6 +108,16 @@ STAGE = {"legal": "legal", "photo": "front_view", "crop": "front_view", "box_che
          "outline": "outline", "check": "outline"}
 COST = {"file": "", "log": None, "per_file": {}}            # filled in by main
 
+# ---- progress lines (the worker shows them in its log while a file is processed)
+STEP_LABEL = {"crop": "finding the front view on the page", "box_check": "checking the crop box",
+              "strip": "planning what to remove from the drawing", "review": "reviewing the finished front view",
+              "outline": "planning the outline", "check": "checking the outline", "photo": "picking a product photo",
+              "legal": "reading the legal text"}
+CALL = {"t0": 0.0}
+
+def step(msg):
+    print(f"      [{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
 def log_cost(r, tool_name):
     u = r.usage
     cw = getattr(u, "cache_creation_input_tokens", 0) or 0
@@ -117,6 +127,7 @@ def log_cost(r, tool_name):
     stage = STAGE.get(tool_name, "other")
     f = COST["per_file"].setdefault(COST["file"], {"front_view": 0.0, "outline": 0.0, "legal": 0.0, "other": 0.0, "calls": 0})
     f[stage] += usd; f["calls"] += 1
+    step(f"   answered in {time.time() - CALL['t0']:.0f}s (${usd:.3f})")
     if COST["log"]:
         COST["log"].write(",".join(map(str, [
             time.strftime("%Y-%m-%d %H:%M:%S"), json.dumps(COST["file"]), stage, tool_name, MODEL,
@@ -132,6 +143,8 @@ def ask(content, tool):
     tool_choice "auto" plus an instruction to answer only through the tool, and retried up to
     2 times if the model replies in text instead."""
     global FORCE_TOOL
+    step(f"Claude: {STEP_LABEL.get(tool['name'], tool['name'])} ...")
+    CALL["t0"] = time.time()
     msgs = [{"role": "user", "content": content}]
     if FORCE_TOOL != "off":
         try:
@@ -534,8 +547,11 @@ def process(pdf, out, reuse_dirs):
     # 2. front view: build, review, apply fixes; up to 4 rounds
     try:
         for attempt in range(4):
+            step(f"front view: building the image (round {attempt + 1} of 4)")
             build()
             v = review_front(front, c["is_scan"]); rep[f"review{attempt}"] = v
+            step("front view: review passed" if v["ok"] else
+                 f"front view: review found problems{'' if attempt == 3 else ', fixing'}: {str(v.get('problems', ''))[:150]}")
             if v["ok"]: break
             rebuild = False
             if v.get("wrong_crop") and not rep.get("recropped_from_page"):   # start again from the page
@@ -574,7 +590,7 @@ def process(pdf, out, reuse_dirs):
             fixes.setdefault("art", []).extend(v.get("artwork_boxes", []))
             if v.get("too_faint"): fixes["darken"] = 3 if c["is_scan"] else 2.5
         else:
-            rep["needs_human"] = "front view"
+            rep["needs_human"] = "front view"; step("front view: still not clean after 4 rounds -> marked NEEDS REVIEW")
     except RuntimeError as e:
         rep["error"] = str(e); return rep
 
@@ -657,6 +673,7 @@ if __name__ == "__main__":
                 if dup and seen[key] in LEGAL:
                     lr = {**LEGAL[seen[key]], "notes": (LEGAL[seen[key]].get("notes", "") + f" Same drawing as {seen[key]}.").strip()}
                 else:
+                    step("legal text: starting")
                     try: lr = LG.extract(pdf, ask, b64, frac_grid)
                     except Exception as e: lr = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
                 lr = {"folder": src.name, "file": pdf.name, **lr}; LEGAL[pdf.stem] = lr
@@ -676,6 +693,7 @@ if __name__ == "__main__":
                     except Exception: meta = {}
                 try:
                     if do_sheet and fj.exists():
+                        step("spec sheet: drawing the PDF")
                         notices = [n["text"] for n in LEGAL.get(pdf.stem, {}).get("notices", [])]
                         supplier = LEGAL.get(pdf.stem, {}).get("supplier") or ""
                         # meta {"description": "..."} replaces "Product description",
@@ -691,6 +709,7 @@ if __name__ == "__main__":
                         rep["sheet_title"] = "entity description" if title != SS.TITLE else "default"
                         rep["sheet"] = "ok"
                     if do_svg and oj.exists():
+                        step("outline: writing the SVG")
                         # meta {"size_mm": [width, height]} -> real-size SVG (100 px per mm); else generic size
                         smm = meta.get("size_mm")
                         try: smm = (float(smm[0]), float(smm[1])) if smm else None

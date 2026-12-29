@@ -521,7 +521,7 @@ def _handle(body, container, uploader=upload):
                 else: result["svg_size_warning"] = "attrmaxwidthmm/attrmaxheightmm missing: generic SVG size"
             if meta:                                    # sidecar read by pipeline.py (sheet + SVG)
                 (work / "in" / f"{name}.meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-            progress(f"running pipeline ({', '.join(sorted(want))}); about a minute of Claude calls")
+            progress(f"running pipeline ({', '.join(sorted(want))}); steps below")
             out, rep = run_pipeline(pdf, work, pipeline_args(want))
             files = outputs(out, name, want)
             missing = sorted(want - {Path(b).suffix[1:] for b in files.values()})
