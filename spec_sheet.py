@@ -101,6 +101,8 @@ def sentence_case(text, names=()):
         if n and len(n) > 2: s = re.sub(re.escape(n), n, s, flags=re.I)
     return s
 
+BORDER_W = 0.75      # one line thickness for the drawing frame and every table border
+
 def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_ROW, fields=FIELDS, qr_url=QR_URL,
                names=()):
     doc = fitz.open()
@@ -126,7 +128,7 @@ def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_RO
 
     # --- drawing frame + front view
     frame = fitz.Rect(fx0, top, fx1, frame_bottom)
-    p.draw_rect(frame, color=GREY_LINE, width=1.5, radius=0.01)
+    p.draw_rect(frame, color=GREY_LINE, width=BORDER_W, radius=0.01)
     if front_jpg and os.path.exists(front_jpg):
         im = cv2.imread(str(front_jpg)); h, w = im.shape[:2]
         box = frame + (18, 18, -18, -18)
@@ -141,8 +143,9 @@ def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_RO
     head_h = 32
     row_h = (frame_bottom - top - head_h) / max(len(FIELDS), len(rows) - 1)   # short tables keep the design's row height
     hr = fitz.Rect(tx0, top, W - M, top + head_h)
-    p.draw_rect(hr, color=GREY_LINE, fill=HEAD_FILL, width=1.5)
-    p.draw_rect(fitz.Rect(tx0, top + head_h, W - M, frame_bottom), color=GREY_LINE, width=0.75)
+    p.draw_rect(hr, color=None, fill=HEAD_FILL)                       # header fill, border drawn below
+    p.draw_rect(fitz.Rect(tx0, top, W - M, frame_bottom), color=GREY_LINE, width=BORDER_W)   # whole table outline
+    p.draw_line(fitz.Point(tx0, top + head_h), fitz.Point(W - M, top + head_h), color=GREY_LINE, width=BORDER_W)
     lab_x, val_x = tx0 + 9, tx0 + 104
     p.insert_textbox(fitz.Rect(lab_x, hr.y0 + 11, val_x - 4, hr.y1), header[0], fontname="hebo", fontsize=8, color=DARK)
     p.insert_textbox(fitz.Rect(val_x, hr.y0 + 11, W - M - 6, hr.y1), header[1], fontname="hebo", fontsize=8, color=DARK)

@@ -332,3 +332,5 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   Settings: `PROCESSING_LOG` (path), `REPORT_HTML` (path), `REPORT_BLOB` (e.g.
   `reports/processing_report.html`: also upload the page to the output container).
   `python report.py` rebuilds the page; `python report.py --serve 8080` serves it live.
+- Spec sheet borders: drawing frame, table outline and the line under the first (RETAIL PRODUCT ID)
+  row all use one thickness, `BORDER_W` = 0.75 pt in spec_sheet.py (frame and header were 1.5 pt).
