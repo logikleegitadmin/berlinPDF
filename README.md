@@ -345,3 +345,8 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   `Claude: reviewing the finished front view ...` / `answered in 38s ($0.019)`,
   `front view: building the image (round 2 of 4)`, `front view: review found problems, fixing: ...`,
   `legal text: page 1 has no text layer -> OCR hint`, `OCR done in 7s`, `spec sheet: drawing the PDF`.
+- Deployment: tesseract-ocr removed from the install steps and the Dockerfile (optional OCR hint;
+  stalled on the VM). DEPLOY.md now has the Azure VM (no Docker) install steps for UAT/PROD.
+- Combination logic: a value's unit is not added when the logic writes that unit anywhere in the
+  same part (`[l]x[w]x[h] mm (...in)` -> `69.1896x69.1896x146.9898 mm (2.724x2.724x5.787 in)`),
+  and an empty value inside `[a]x[b]x[c]` is dropped together with its `x` (no `xx` gaps).

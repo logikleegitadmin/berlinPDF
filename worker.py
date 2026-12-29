@@ -242,12 +242,16 @@ def combine(ev, logic):
             if part.strip(): kept.append((parts[k - 1] if k else "", part))
             continue
         filled = []
+        static = re.sub(r"\[[^\]]+\]", " ", part).lower()      # the logic's own text in this part
         def sub(m):
             vals = _attr_values(ev, m.group(1).strip())
-            after = part[m.end():].lstrip().lower()
-            txt = ", ".join(f"{t} {u}" if u and not after.startswith(u.lower()) and not t.endswith(u) else t for t, u in vals)
-            filled.append(bool(txt)); return txt
+            # unit is skipped when the logic writes it itself anywhere in this part ("[a]x[b] mm")
+            txt = ", ".join(f"{t} {u}" if u and not re.search(rf"(?<![a-z]){re.escape(u.lower())}(?![a-z])", static)
+                            and not t.endswith(u) else t for t, u in vals)
+            filled.append(bool(txt)); return txt or "\x00"
         t = re.sub(r"\[([^\]]+)\]", sub, part)
+        # an empty value inside "[a]x[b]x[c]" is dropped with its "x" joiner (no "mmxx" gaps)
+        t = re.sub(r"\s*[x×]\s*\x00|\x00\s*[x×]\s*", "", t).replace("\x00", "")
         if any(filled):
             any_val = True; kept.append((parts[k - 1] if k else "", t))
     if not any_val: return None
