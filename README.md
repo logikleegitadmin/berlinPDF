@@ -350,3 +350,6 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
 - Combination logic: a value's unit is not added when the logic writes that unit anywhere in the
   same part (`[l]x[w]x[h] mm (...in)` -> `69.1896x69.1896x146.9898 mm (2.724x2.724x5.787 in)`),
   and an empty value inside `[a]x[b]x[c]` is dropped together with its `x` (no `xx` gaps).
+- Spec-sheet table numbers are rounded to `TABLE_DECIMALS` places (default 2) for every row,
+  standard and combination (69.1896 -> 69.19, 2.724 -> 2.72); trailing zeros dropped (16.00 -> 16).
+  Text, whole numbers and codes like 3923.30.0090 are unchanged. `TABLE_DECIMALS=-1` turns it off.
