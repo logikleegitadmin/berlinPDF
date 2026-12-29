@@ -34,7 +34,10 @@ from PIL import Image, ImageDraw, ImageFont
 
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")   # check current model ids in the docs
 HERE = Path(__file__).parent
-client = anthropic.Anthropic()
+# a call that gets no answer is dropped after CLAUDE_TIMEOUT seconds and retried (CLAUDE_RETRIES times),
+# instead of the library default of 10 minutes per attempt
+client = anthropic.Anthropic(timeout=float(os.environ.get("CLAUDE_TIMEOUT", "120")),
+                             max_retries=int(os.environ.get("CLAUDE_RETRIES", "4")))
 
 RULES = """You prepare images from packaging technical-spec PDFs (bottles, jars, jugs, tubes,
 caps, closures, pumps, sprayers, pails).
