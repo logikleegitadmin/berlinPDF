@@ -28,7 +28,7 @@ BERLIN_NOTICE = ("This document contains confidential and proprietary informatio
                  "its suppliers, is provided solely for evaluating and purchasing products from Berlin, and may not "
                  "be copied, used for any other purpose, or disclosed to any third party without Berlin's prior "
                  "written consent.")
-HEADER_ROW = ("RETAIL PRODUCT ID", "-")
+HEADER_ROW = ("Retail Product Id", "-")
 FIELDS = [("Style", "-"), ("Normalized Fill Volume", "-"), ("Neck Finish Style", "-"),
           ("Neck Finish Shorthand", "-"), ("Packing Schema", "-"), ("Material /Material 2", "-"),
           ("Primary Color", "-"), ("Tamper Evident Capable", "-"), ("CRSF Type", "-"),
