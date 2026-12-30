@@ -635,6 +635,8 @@ if __name__ == "__main__":
     ap.add_argument("--no-sheet", action="store_true", help="skip the Berlin spec-sheet PDF (and the legal step it needs)")
     ap.add_argument("--no-outline", action="store_true", help="skip the outline (no outline JPG, compare image or SVG)")
     ap.add_argument("--no-photo", action="store_true", help="no product-photo fallback when a sheet has no drawing")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="process this many PDFs at the same time (default 1 = one after another)")
     a = ap.parse_args()
     do_images = not a.legal_only
     NO_PHOTO = a.no_photo
@@ -650,7 +652,64 @@ if __name__ == "__main__":
     new = not (out / "cost_log.csv").exists()
     COST["log"] = open(out / "cost_log.csv", "a")
     if new: COST["log"].write("time,file,stage,step,model,input_tokens,cache_write_tokens,cache_read_tokens,output_tokens,cost_usd\n")
-    with open(out / "report.jsonl", "a") as log, open(out / "legal.jsonl", "a") as llog:
+    if a.workers > 1 and len(pdfs) > 1:
+        # ---- parallel: each group of PDFs runs as its own pipeline.py in a temporary folder; its
+        # results are merged into `out` as soon as it finishes, so the output folder, report.jsonl,
+        # cost_log.csv, legal.jsonl, Legal Language.xlsx and cost_summary.csv look like a normal run.
+        import subprocess, tempfile, threading
+        from concurrent.futures import ThreadPoolExecutor
+        groups = {}
+        for pdf in pdfs: groups.setdefault(base_name(pdf.stem), []).append(pdf)   # duplicates stay together
+        fwd = [x for x, on in (("--legal", a.legal), ("--legal-only", a.legal_only), ("--no-sheet", a.no_sheet),
+                                ("--no-outline", a.no_outline), ("--no-photo", a.no_photo)) if on]
+        if a.reuse: fwd += ["--reuse"] + [str(Path(x).resolve()) for x in a.reuse]
+        merge_lock = threading.Lock()
+        SKIP = {"report.jsonl", "cost_log.csv", "legal.jsonl", "cost_summary.csv", "Legal Language.xlsx"}
+        print(f"Processing {len(pdfs)} PDF(s) with {min(a.workers, len(groups))} at a time", flush=True)
+
+        def run_group(group):
+            tag = group[0].stem[:12]
+            with tempfile.TemporaryDirectory(prefix="pipe_") as d:
+                tin, tout = Path(d) / "in", Path(d) / "out"; tin.mkdir()
+                for pdf in group:
+                    shutil.copy(pdf, tin / pdf.name)
+                    mp = pdf.with_name(pdf.stem + ".meta.json")
+                    if mp.exists(): shutil.copy(mp, tin / mp.name)
+                cmd = [sys.executable, os.environ.get("PIPELINE_CHILD") or str(Path(__file__).resolve()), str(tin), str(tout)] + fwd
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     env=dict(os.environ, PYTHONUNBUFFERED="1"))
+                for line in p.stdout:
+                    if line.strip() and not line.startswith(("Legal language written to", "Cost this run:")):
+                        print(f"{tag:<12} | {line.rstrip()}", flush=True)
+                p.wait()
+                with merge_lock:
+                    for f in tout.rglob("*"):                      # images, sheets, SVGs, review files
+                        if f.is_file() and f.name not in SKIP:
+                            dest = out / f.relative_to(tout); dest.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(f, dest)
+                    lines = (tout / "cost_log.csv").read_text().splitlines()[1:] if (tout / "cost_log.csv").exists() else []
+                    if lines: COST["log"].write("\n".join(lines) + "\n"); COST["log"].flush()
+                    if (tout / "legal.jsonl").exists():
+                        with open(out / "legal.jsonl", "a") as llog:
+                            for l in (tout / "legal.jsonl").read_text(encoding="utf-8").splitlines():
+                                if l.strip():
+                                    lr = json.loads(l); lr["folder"] = src.name      # real input folder name
+                                    llog.write(json.dumps(lr, ensure_ascii=False) + "\n")
+                    if (tout / "report.jsonl").exists():
+                        with open(out / "report.jsonl", "a") as log:
+                            for l in (tout / "report.jsonl").read_text().splitlines():
+                                if not l.strip(): continue
+                                rep = json.loads(l); log.write(l + "\n")
+                                COST["per_file"][rep["name"]] = {**ZERO(), **rep.get("cost_usd", {})}
+                                TIMES[rep["name"]] = rep.get("seconds") or {"front_view": 0, "outline": 0, "legal": 0, "total": 0}
+                    elif p.returncode:
+                        for pdf in group:
+                            print(f"{pdf.name} -> NEEDS REVIEW:error: pipeline stopped (exit code {p.returncode})", flush=True)
+
+        with ThreadPoolExecutor(max_workers=a.workers) as pool:
+            for fut in [pool.submit(run_group, g) for g in groups.values()]: fut.result()
+    else:
+      with open(out / "report.jsonl", "a") as log, open(out / "legal.jsonl", "a") as llog:
         for pdf in pdfs:
             key = base_name(pdf.stem); COST["file"] = pdf.stem; t0 = time.time()
             dup = key in seen and len(key) > 6

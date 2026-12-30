@@ -372,3 +372,13 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   processed is never picked up twice; the cost log, processing log and HTML report are written by
   one thread at a time; pipeline log lines carry the first 8 characters of their inbox file name
   (`ba254655 | ...`) so parallel runs can be told apart. `INBOX_WORKERS=1` = one at a time as before.
+- `pipeline.py --workers N` processes N PDFs at the same time (default 1 = one after another).
+  Each PDF (with any duplicates of it) runs as its own pipeline in a temporary folder and is merged
+  into the output folder when it finishes: same Front Views / Spec Sheets / SVG folders, one
+  report.jsonl, cost_log.csv, legal.jsonl, Legal Language.xlsx and cost_summary.csv. Console lines
+  are prefixed with the PDF name. Works with --limit, --legal, --legal-only, --no-sheet,
+  --no-outline, --no-photo and --reuse.
+- Table numbers now rounded to 1 decimal place by default (`TABLE_DECIMALS=1`):
+  `69.2x69.2x147 mm (2.7x2.7x5.8 in)`.
+- Rounded table numbers always show their decimal place (146.9898 -> 147.0, 16.00 -> 16.0);
+  values stored as whole numbers (16, 290) stay whole.

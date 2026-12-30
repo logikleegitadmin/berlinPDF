@@ -210,16 +210,15 @@ def table_config(hierarchy, session=None):
     _CONFIG_CACHE[pat] = (time.time(), rows)
     return rows
 
-TABLE_DECIMALS = int(os.environ.get("TABLE_DECIMALS", "2"))
+TABLE_DECIMALS = int(os.environ.get("TABLE_DECIMALS", "1"))
 _DEC = re.compile(r"[+-]?\d+\.\d+")
 
 def fmt_number(t):
     """Spec-sheet table numbers: a plain decimal value is rounded to TABLE_DECIMALS places
-    (69.1896 -> 69.19, 2.724 -> 2.72, 146.9898 -> 146.99); trailing zeros are dropped
-    (2.70 -> 2.7, 16.00 -> 16). Text, whole numbers and codes such as 3923.30.0090 are kept."""
+    always showing that many places (69.1896 -> 69.2, 146.9898 -> 147.0, 16.00 -> 16.0).
+    Text, whole numbers (16, 290) and codes such as 3923.30.0090 are kept as they are."""
     if TABLE_DECIMALS < 0 or not _DEC.fullmatch(t): return t
-    r = f"{float(t):.{TABLE_DECIMALS}f}"
-    return r.rstrip("0").rstrip(".") if "." in r else r
+    return f"{float(t):.{TABLE_DECIMALS}f}"              # fixed places: 146.9898 -> 147.0
 
 def _attr_values(ev, attr):
     vals = ((((ev.get("data") or {}).get("attributes") or {}).get(attr) or {}).get("values")) or []
