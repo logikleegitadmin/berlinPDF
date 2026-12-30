@@ -24,6 +24,27 @@ KEEP = {"T","E","H","S","I","H1","H2","H4","REF","REF.","MIN","MIN.","MAX","MAX.
 report = {"name": base}
 KEEPPIX = []   # kept dimension text, in crop pixels; edge cleanup never removes blobs touching these
 
+def boxy_neighbour(mask, ink):
+    """True when the blob encloses at least two clear areas (table cells, the rings of a bottom view):
+    dimension / extension lines with their arrowheads never enclose anything that big."""
+    m8 = (mask & (ink > 0)).astype(np.uint8)
+    # close it along the crop edge it is cut by, so cut-open table cells count as enclosed areas
+    ys, xs = np.where(m8 > 0)
+    if len(xs):
+        H_, W_ = m8.shape; y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
+        if x1 >= W_ - 5: m8[y0:y1 + 1, W_ - 2:] = 1
+        if x0 <= 4: m8[y0:y1 + 1, :2] = 1
+        if y1 >= H_ - 5: m8[H_ - 2:, x0:x1 + 1] = 1
+        if y0 <= 4: m8[:2, x0:x1 + 1] = 1
+    cnts, hier = cv2.findContours(m8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None: return False
+    holes = 0
+    for c, hh in zip(cnts, hier[0]):
+        if hh[3] >= 0:                                    # an inner contour = an enclosed area
+            x_, y_, w_, h_ = cv2.boundingRect(c)
+            if w_ >= 40 and h_ >= 25 and cv2.contourArea(c) >= 1500: holes += 1
+    return holes >= 2
+
 def drop_border_bits(img):
     """remove ink blobs that touch the crop edge (pieces of other views, tables, notes) unless they are the main drawing"""
     g = np.asarray(img.convert("L")); ink = (g < 235).astype(np.uint8)
@@ -37,6 +58,13 @@ def drop_border_bits(img):
     for k in range(1, n):
         if k == main: continue
         x, y, w, h, _ = st[k]
+        at_edge = x <= m or y <= m or x + w >= W - m or y + h >= H - m
+        if at_edge and boxy_neighbour(lab == k, ink):
+            # a table or another view cut by the crop edge: it encloses several areas (cells, rings),
+            # which dimension lines never do. Remove it and everything inside its box, kept text too.
+            arr[(lab == k) & (ink > 0)] = 255
+            sub = (slice(y, y + h), slice(x, x + w)); arr[sub][ink[sub] > 0] = 255
+            removed += 1; report["edge_tables_views"] = report.get("edge_tables_views", 0) + 1; continue
         if any(x < kx1 + 6 and x + w > kx0 - 6 and y < ky1 + 6 and y + h > ky0 - 6 for kx0, ky0, kx1, ky1 in KEEPPIX): continue
         small = w < 0.6 * mw and h < 0.6 * mh
         thin = min(w, h) < 20 and max(w, h) > 0.5 * max(W, H)      # frame / border rules
@@ -244,7 +272,8 @@ def tok_ok(t):
 lines = collections.defaultdict(list)
 for w in words: lines[(w[5], w[6])].append(w)
 BLACK = re.compile(r"\b(VIEW|VIEWS|SECTION|COUPE|SCALE|ECHELLE|DETAIL|DETALLE|SEE|VOIR|NOTE|NOTES|UNCONTROLLED|COPY|FINISH|FINISHES|CAVITY|CHAINSTIPPLE|STIPPLE|PUNTMARK|LOGO|GATE|TITLE|DRAWN|APPROVED|MATERIAL|REV\.?|SHEET|DWG|PROPRIETARY|CONFIDENTIAL|TOLERANCE[S]?|UNLESS|PRODUCTION|YEAR|PARTING|ORIENTATION)\b", re.I)
-ALLOW = {"PLACES","PLACE","OVERALL","PERIMETER","LABEL","PANEL","HEIGHT","WIDTH","LENGTH","DEPTH","FILL","POINT","PUSH","CIRCUMFERENCE","DECO","AREA","APPROX","CAPACITY","SERRATION","SPOUT","BOTTOM","FLAT","CAP","FROM","TOP","MINIMUM","MAXIMUM","INSPECTION","BODY","AT","THREAD","CURL","PANEL","FEATURE","CLOSED","MAX","MIN","REF","TYP","DIA","THRU","LEVEL","INSIDE","OUTSIDE","WALL","TIP","SEAL","ORIFICE","NOMINAL","SQ","HT","ML","CC","OZ","GMS","GRAMS","TO","OF","AND","THE","WITH","PITCH","PL","LITER","LITRE","OAH","SEATED","INNER","OUTER","HSEATED","HINNER","DÉCENTRAGE","DECENTRAGE","DCENTRAGE","INTRIEUR","LVRE","MESURE","INTÉRIEUR","INTERIEUR","LÈVRE","LEVRE"}
+ALLOW = {"PLACES","PLACE","OVERALL","PERIMETER","LABEL","PANEL","HEIGHT","WIDTH","LENGTH","DEPTH","FILL","POINT","PUSH","CIRCUMFERENCE","DECO","AREA","APPROX","CAPACITY","SERRATION","SPOUT","BOTTOM","FLAT","CAP","FROM","TOP","MINIMUM","MAXIMUM","INSPECTION","BODY","AT","THREAD","CURL","PANEL","FEATURE","CLOSED","MAX","MIN","REF","TYP","DIA","THRU","LEVEL","INSIDE","OUTSIDE","WALL","TIP","SEAL","ORIFICE","NOMINAL","SQ","HT","ML","CC","OZ","GMS","GRAMS","TO","OF","AND","THE","WITH","PITCH","PL","LITER","LITRE","OAH","SEATED","INNER","OUTER","HSEATED","HINNER","DÉCENTRAGE","DECENTRAGE","DCENTRAGE","INTRIEUR","LVRE","MESURE","INTÉRIEUR","INTERIEUR","LÈVRE","LEVRE",
+         "OAL","OAW","OAH","TRIM","LONG","WIDE","HIGH","DEEP","LG"}   # 4" OAL, 3/4" TRIM (858 brush)
 MEAS = re.compile(r"^[\[\(\{\"']*[Øø⌀∅R]?\.?\d")
 def info(ws):
     txt = " ".join(w[4] for w in ws)
@@ -639,6 +668,9 @@ _imgs = p.get_image_info()
 _img_area = sum(fitz.Rect(i["bbox"]).get_area() for i in _imgs)
 for info in (_imgs if _img_area < 0.5 * p.mediabox.get_area() else []):
     ir = fitz.Rect(info["bbox"])
+    ov = (fitz.Rect(ir) & cl).get_area()
+    if ov >= 0.25 * cl.get_area() or ov >= 0.5 * ir.get_area():
+        continue          # mostly inside the crop / a big part of it: the part's own picture (a photo sheet)
     if ir.intersects(cl) and not ir.contains(cl) and not (cl + (-0.5, -0.5, 0.5, 0.5)).contains(ir):
         p.add_redact_annot(ir & cl, fill=None)
         p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
@@ -808,6 +840,15 @@ if not a.nooutline:
         else:
             big = max(cv2.contourArea(c) for c in cnts)
             cnts = [c for c in cnts if cv2.contourArea(c) > 0.02 * big]
+            # a shape cut by the crop edge is a piece of a neighbouring view (the bottom of a top view
+            # circle above the jar), not part of this one: only the biggest shape may touch an edge
+            Hh, Ww = g.shape; mx = max(cnts, key=cv2.contourArea)
+            def at_edge(c):
+                x_, y_, w_, h_ = cv2.boundingRect(c)
+                return x_ <= 3 or y_ <= 3 or x_ + w_ >= Ww - 3 or y_ + h_ >= Hh - 3
+            dropped = [c for c in cnts if c is not mx and at_edge(c)]
+            if dropped:
+                cnts = [c for c in cnts if c is mx or not at_edge(c)]; report["outline_dropped_edge_shapes"] = len(dropped)
             canvas = np.full_like(g, 255)
             cv2.drawContours(canvas, cnts, -1, 0, thickness=6, lineType=cv2.LINE_AA)
             ys, xs = np.where(canvas < 128); mg = 40

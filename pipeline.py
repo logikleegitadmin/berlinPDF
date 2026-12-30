@@ -382,6 +382,9 @@ OUTLINE_TOOL = {"name": "outline", "description": "How to make the outline. Poin
                "description": "auto: the part is drawn with closed solid lines or is shaded; trace: gaps, dimensions as thick as the part, pumps with dip tube, overlapping text"},
     "roi": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
             "description": "auto: x0,y0,x1,y1 tight box around the part only, in PIXELS of this image"},
+    "blank": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+              "description": "auto: boxes (x0,y0,x1,y1 pixels) inside the roi that are NOT part but would close a shape "
+                             "with it, e.g. extension and dimension lines beside the finish, a leader with text touching the wall"},
     "points": {"type": "string", "description": "trace: 'x,y' pixels, 'c:x,y' = curve control point, '|' starts a second polygon"},
     "axis": {"type": "number", "description": "trace of a symmetric part: x of the centre line; then give only the RIGHT half, from top centre clockwise to bottom centre"}}}}
 
@@ -621,7 +624,8 @@ def process(pdf, out, reuse_dirs):
         s = scaled(front).size; W, H = Image.open(front).size
         if plan["method"] == "auto" and plan.get("roi"):
             r = plan["roi"]; roi = f"{r[0]/s[0]:.4f},{r[1]/s[1]:.4f},{r[2]/s[0]:.4f},{r[3]/s[1]:.4f}"
-            res = run(HERE / "rasteroutline.py", front, outline, "--roi", roi, "--overlay", ov)
+            bl = ";".join(f"{q[0]/s[0]:.4f},{q[1]/s[1]:.4f},{q[2]/s[0]:.4f},{q[3]/s[1]:.4f}" for q in plan.get("blank") or [] if len(q) == 4)
+            res = run(HERE / "rasteroutline.py", front, outline, "--roi", roi, "--overlay", ov, *(["--blank", bl] if bl else []))
             if res.returncode: fb = "automatic outline found no closed shape; trace it"; continue
         else:
             args = [HERE / "trace.py", front, outline, ov, plan.get("points", "")]

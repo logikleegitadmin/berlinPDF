@@ -29,22 +29,38 @@ for t in [t for t in a.blank.split(";") if t.strip()]:
     b = frac(t); work[int(b[1] * H):int(b[3] * H), int(b[0] * W):int(b[2] * W)] = 255
 area = (X1 - X0) * (Y1 - Y0)
 
-best = None
-for thr in ([a.thr] if a.thr else [170, 210, 240]):
-    ink = (work < thr).astype(np.uint8) * 255
-    for kc in (5, 9, 15, 21):
-        k = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((kc, kc), np.uint8))
-        pad = cv2.copyMakeBorder(k, 2, 2, 2, 2, cv2.BORDER_CONSTANT, 0); ff = pad.copy()
-        cv2.floodFill(ff, np.zeros((pad.shape[0] + 2, pad.shape[1] + 2), np.uint8), (0, 0), 255)
-        body = cv2.bitwise_not(ff)[2:-2, 2:-2]
-        o = max(9, int(min(Y1 - Y0, X1 - X0) * 0.03))
-        body = cv2.morphologyEx(body, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (o, o)))
-        n, lab, st, _ = cv2.connectedComponentsWithStats(body)
-        if n > 1:
-            j = 1 + int(np.argmax(st[1:, 4]))
-            if st[j, 4] > (0.25 if a.roi else 0.08) * area:
-                best = (lab == j).astype(np.uint8) * 255; break
-    if best is not None: break
+def find(solid):
+    """line pass (solid=False): the white area enclosed by outline lines (line drawings, scans).
+    solid pass: everything the outside cannot reach, ink included (a shaded 3D render is solid grey;
+    lines drawn across the part, such as a level line over a scanned bottle, do not split it)."""
+    # solid pass: pale levels first, so faint scan walls have no gaps the outside could leak through
+    for thr in ([a.thr] if a.thr else ([240, 210, 170] if solid else [170, 210, 240])):
+        ink = (work < thr).astype(np.uint8) * 255
+        for kc in (5, 9, 15, 21):
+            k = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((kc, kc), np.uint8))
+            pad = cv2.copyMakeBorder(k, 2, 2, 2, 2, cv2.BORDER_CONSTANT, 0); ff = pad.copy()
+            cv2.floodFill(ff, np.zeros((pad.shape[0] + 2, pad.shape[1] + 2), np.uint8), (0, 0), 128 if solid else 255)
+            body = (((ff != 128) * 255).astype(np.uint8) if solid else cv2.bitwise_not(ff))[2:-2, 2:-2]
+            o = max(9, int(min(Y1 - Y0, X1 - X0) * 0.03))
+            body = cv2.morphologyEx(body, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (o, o)))
+            n, lab, st, _ = cv2.connectedComponentsWithStats(body)
+            if n > 1:
+                j = 1 + int(np.argmax(st[1:, 4]))
+                tall = st[j, 3] >= 0.6 * (Y1 - Y0) or st[j, 2] >= 0.6 * (X1 - X0)
+                # a slim part (a brush on a cap, a dropper) fills little of its box but spans most of it
+                if st[j, 4] > (0.25 if a.roi else 0.08) * area or (solid and a.roi and tall and st[j, 4] > 0.06 * area):
+                    return (lab == j).astype(np.uint8) * 255
+    return None
+
+best = find(False)
+if a.roi:
+    sol = find(True)
+    if sol is not None:
+        sb = cv2.boundingRect(sol); frame = sb[2] >= 0.97 * (X1 - X0) and sb[3] >= 0.97 * (Y1 - Y0)
+        # the line pass found only a piece of the part (a line splits it), or nothing: take the solid shape,
+        # unless that just fills the whole region (a frame or dimension box around it)
+        if not frame and (best is None or best.sum() < 0.75 * sol.sum()):
+            best = sol; print("solid shape")
 if best is None:
     print("FAIL"); sys.exit(1)
 

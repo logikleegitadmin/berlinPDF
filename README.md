@@ -439,3 +439,34 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   mostly a raster image and has clearly red pixels (> 0.05%), those and the pale pink fringe within
   ~6 px of them are whitened. Dark lines under the stamp (black outline, blue dimensions) stay. Report
   key `red_stamp_px`. Vector drawings still use the review's `dropred` choice. Fixes 4oz PET Cosmo Rd.
+- "Pictures cut by the crop edge" removal no longer deletes the part's own photo: an image that
+  covers >= 25% of the crop, or lies mostly (>= 50%) inside it, is kept even if the crop edge cuts
+  it (28oz Bullet Round DS1.5 photo sheet: the bottle photo was removed, leaving only dimensions).
+- Vector outline: a shape touching the crop edge that isn't the main part is left out - it is a
+  piece of a neighbouring view (71-1720B 2oz jar: the bottom of the top-view circle above the jar
+  showed in the outline). Report key `outline_dropped_edge_shapes`.
+
+### Tables and other views cut by the crop edge (300ml Malibu)
+- `drop_border_bits` now removes a separate shape touching the crop edge when it encloses two or more clear areas
+  (table cells, the rings of a bottom view), after closing it along the edge it is cut by. The text inside its box goes too.
+  Dimension lines never enclose areas that big, so the part's own dimensions stay. Counted as `edge_tables_views` in the report.
+
+### Brush on a cap (858 National Novelty Brush): shaded 3D render as the front view
+- The empty front view came from a run this morning, before the cut-picture rule was changed: the picture
+  reached 0.5 pt below the crop, so it was treated as "cut" and removed, with the text over it. The current
+  rule keeps a picture that is mostly inside the crop.
+- make2: "OAL", "OAW", "TRIM", "LONG", "WIDE", "HIGH", "DEEP", "LG" count as dimension words, so `4" OAL` and
+  `3/4" TRIM` stay when not all text is kept.
+- rasteroutline: when no area enclosed by lines is found, a second pass takes the ink itself as the part
+  (shaded renders are solid grey). In that pass a slim part spanning ≥60% of the region's height or width
+  is accepted from 6% of the region (a brush fills little of its box). Line drawings take the first pass, unchanged.
+
+### Faint scan with a handle (3782 Galloncino 50)
+- The empty front view came from a run this morning (11:21), before the cut-picture rule changed: the scan is
+  page-sized, so it was treated as "cut by the crop" and removed. Today's code keeps it (pictures covering ≥50%
+  of the page are the drawing itself). The scan is faint; the review's too_faint answer already applies `--darken 3`.
+- rasteroutline: the line pass found only the lower body (a line drawn across the shoulder splits it). With a
+  roi it now also runs the solid pass (ink + enclosed areas, pale levels 240/210/170 first) and takes that shape
+  when the line pass found under 75% of it, unless it just fills the whole roi (a frame).
+- The outline plan can now give `blank` boxes (dimension/extension lines that would close a shape with the part,
+  e.g. 15.8 / 15.4 beside the finish); they are passed to rasteroutline as `--blank`.
