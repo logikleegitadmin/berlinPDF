@@ -101,8 +101,14 @@ def sentence_case(text, names=()):
         if n and len(n) > 2: s = re.sub(re.escape(n), n, s, flags=re.I)
     return s
 
-TITLE_LIFT = 3.5     # pt the description box is raised so capitals line up with the logo top
-LOGO_GAP = 8         # space between the logo and the product description (pt)
+# header positions from the customer's "Tech Spec Header Placement Guide" (pt, from the page's top-left)
+HDR = {"logo": (30, 19, 71.35, 49),      # A: visible logo artwork (incl. the ®), 41.35 x 30
+       "text_x": 88,                     # B: left edge of the product text
+       "contact_right": 766,             # C: right edge of website / phone
+       "qr": (782, 19, 812, 49),         # D: QR code, 30 x 30
+       "base1": 31.2, "base2": 44.0,     # baselines of line 1 and line 2 (both text blocks)
+       "text_size": 10, "contact_size": 7}
+URL_Y = HDR["base1"]
 BORDER_W = 0.75      # one line thickness for the drawing frame and every table border
 
 def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_ROW, fields=FIELDS, qr_url=QR_URL,
@@ -116,30 +122,45 @@ def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_RO
     tx0 = W - M - TABLE_W                              # table left
     fx0, fx1 = M, tx0 - 10                             # drawing frame
 
-    # --- header: logo + description
-    title_x, title_y = M + 60, 26
+    # --- header, laid out by the customer's placement guide (see HDR)
     if LOGO.exists():
-        # the logo file has a white margin round it: draw only the visible logo (same size and
-        # place as before) and start the description LOGO_GAP pt after its right edge
+        # place the visible artwork only: the logo file has empty space round it, which is ignored
         from PIL import Image
-        im = Image.open(LOGO).convert("RGB"); w, h = im.size
-        box = fitz.Rect(M - 4, 14, M + 50, 58); s = min(box.width / w, box.height / h)
-        ox, oy = box.x0 + (box.width - w * s) / 2, box.y0 + (box.height - h * s) / 2
-        bb = Image.eval(im.convert("L"), lambda v: 255 if v < 235 else 0).getbbox() or (0, 0, w, h)
-        r = fitz.Rect(ox + bb[0] * s, oy + bb[1] * s, ox + bb[2] * s, oy + bb[3] * s)
+        im = Image.open(LOGO).convert("RGB")
+        bb = Image.eval(im.convert("L"), lambda v: 255 if v < 235 else 0).getbbox() or (0, 0, *im.size)
         buf = io.BytesIO(); im.crop(bb).save(buf, "PNG")
-        p.insert_image(r, stream=buf.getvalue())
-        title_x, title_y = r.x1 + LOGO_GAP, r.y0
-    # description box starts at the top of the visible logo; the small lift puts the top of the
-    # capital letters level with the top of the logo (textbox lines start with some headroom)
-    fit_text(p, fitz.Rect(title_x, title_y - TITLE_LIFT, tx0 - 20, 60), title, "helv", 9.6, DARK)
+        p.insert_image(fitz.Rect(HDR["logo"]), stream=buf.getvalue(), keep_proportion=True)
+    # B: product description, Helvetica 10 pt, left edge at 88 pt, ending before the right edge of the
+    # drawing box, at most two lines on the guide's
+    # baselines (31.2 / 44). If it needs more than two lines it is set smaller (down to 7 pt, same
+    # baselines); only then is the end of line 2 shortened with "...".
+    room = fx1 - HDR["text_x"]                      # never past the right edge of the drawing box below
+    L = lambda t, sz: fitz.get_text_length(t, fontname="helv", fontsize=sz)
 
-    # --- top right: web / phone + QR
-    qr = fitz.Rect(W - M - 26, 22, W - M, 48)
-    p.insert_image(qr, stream=qr_png(qr_url))
-    for txt, y in (("BERLINPACKAGING.COM", 31), ("1.800.2.BERLIN", 42)):     # right-aligned to the QR
-        tl = fitz.get_text_length(txt, fontname="hebo", fontsize=7)
-        p.insert_text((qr.x0 - 6 - tl, y), txt, fontname="hebo", fontsize=7, color=RED)
+    def wrap(words, sz):
+        lines, cur = [], ""
+        for w in words:
+            t = (cur + " " + w).strip()
+            if cur and L(t, sz) > room: lines.append(cur); cur = w
+            else: cur = t
+        return lines + ([cur] if cur else [])
+
+    words = str(title or "").split()
+    size = HDR["text_size"]
+    while size > 7 and len(wrap(words, size)) > 2: size -= 0.25
+    lines = wrap(words, size)
+    if len(lines) > 2:
+        last = " ".join(lines[1:])
+        while len(last) > 1 and L(last + "...", size) > room: last = last[:-1].rstrip()
+        lines = [lines[0], last + "..."]
+    for text, base in zip(lines, (HDR["base1"], HDR["base2"])):
+        p.insert_text((HDR["text_x"], base), text, fontname="helv", fontsize=size, color=DARK)
+
+    # C + D: website / phone right-aligned at 766 pt (Helvetica Bold 7 pt, Berlin red) and the QR code
+    p.insert_image(fitz.Rect(HDR["qr"]), stream=qr_png(qr_url))
+    for txt, y in (("BERLINPACKAGING.COM", HDR["base1"]), ("1.800.2.BERLIN", HDR["base2"])):
+        tl = fitz.get_text_length(txt, fontname="hebo", fontsize=HDR["contact_size"])
+        p.insert_text((HDR["contact_right"] - tl, y), txt, fontname="hebo", fontsize=HDR["contact_size"], color=RED)
 
     # --- drawing frame + front view
     frame = fitz.Rect(fx0, top, fx1, frame_bottom)

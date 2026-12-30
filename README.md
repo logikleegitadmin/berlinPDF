@@ -382,3 +382,60 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   `69.2x69.2x147 mm (2.7x2.7x5.8 in)`.
 - Rounded table numbers always show their decimal place (146.9898 -> 147.0, 16.00 -> 16.0);
   values stored as whole numbers (16, 290) stay whole.
+- Spec sheet header: the description's first line now sits on the same baseline as
+  "BERLINPACKAGING.COM" (`URL_Y` in spec_sheet.py), replacing the logo-top alignment (`TITLE_LIFT`).
+- Spec sheet header follows the customer's "Tech Spec Header Placement Guide" (A4 landscape, pt from
+  top-left; `HDR` in spec_sheet.py): logo artwork at 30,19 - 71.35,49 (41.35 x 30, empty space in the
+  file ignored); product description Helvetica 10 pt #231F20 at x 88 on up to two lines (baselines
+  31.2 and 44); website/phone Helvetica Bold 7 pt #E21A22 right edge 766, same baselines; QR
+  782,19 - 812,49; content from 62 pt. A description needing more than two lines is set smaller
+  (min 7 pt), then the end of line 2 is shortened with "...".
+- Watermark removal (make2.py): when the crop is mostly a raster (scanned) image and the scan has a
+  second large flat tone just below paper white (>= 4% of the pixels, grey 185..paper-5), that tone
+  and anything lighter is whitened (threshold = tone - 14). Report key `watermark_removed`. Vector
+  drawings are not touched. Fixes the faded logo behind 0C23-104 DECANTER ODETTE BRUNI.
+- Spec sheet header: the product description never runs past the right edge of the drawing box
+  (612 pt); it wraps there, onto the guide's second line.
+- Detail callout circles are now also removed when the run keeps all text (`--keepall`, set after a
+  "lost values" review round or for Phoenix-type labels); that skip is why circles came back on some
+  files (1 oz Bullet 1940). With keep-all, only a letter sitting on the ring is removed. The callout's
+  arrowheads (short pieces of the same path within 14 pt of the letter) are removed too.
+- Blue graph-paper grid on scanned sheets is removed (make2.py): light-blue pixels forming long thin
+  horizontal / vertical lines, plus the rest of each found grid row/column on open paper; never
+  inside a shaded part (only where most of the surrounding 41 px is near-white paper) and never
+  dark ink. Report key `raster_grid_px`. Fixes 2oz Cyl Rd (PC). (`GRID_DEBUG=<png>` saves the mask.)
+- Dashed detail boxes (the square "A" frame round a neck) are removed like detail circles
+  (make2.py `detail_boxes`): four dashed sides forming a rectangle - drawn either with a dash
+  pattern or as rows of short evenly spaced dashes - plus a single capital letter next to it.
+  Works in keep-all-text runs too (then only a letter touching the frame goes). Report key
+  `detail_boxes`. Fixes 8 oz Pete Imperial 29-M102-02D.
+- Dashed "see detail" ovals round a neck are removed too (make2.py `detail_ellipses`): short thin
+  pieces (dashes and dash-dot dots, also when many sit inside one path) lying on one ellipse all
+  the way round, with gaps (25-95% of the outline drawn, so solid round outlines are never taken);
+  found by an ellipse fit. The arrowhead touching the oval and its leader line go with it. Report
+  key `detail_ovals`. Fixes 8J89PET. Line removal now also covers dot-sized pieces (round ends).
+- Vector grid (Classic Containers sheets): white-filled shapes (the part silhouette, detail panels)
+  no longer protect grid lines from being whitened - the grid inside them survived before
+  (9 oz Ribbed Shoulder Round). Light-grey grid pixels right beside a black line are also whitened
+  (they were left behind when edge cleanup later removed a neighbouring view's line); grey lines
+  such as grey dimension lines keep full protection. Same white-fill rule in the detail-circle mask.
+- Part-outline protection (protect.py `part_edge`) now also works on scans whose outline is broken /
+  dotted: if no clear part shows up, it retries with bigger gap-closing (x1.6, x2.4). Before, such
+  scans got no protection at all, so a white box over a callout could cut the part (12oz SS
+  cylinder: the "28-410 Neck Finish" box took the right side of the finish). Unchanged for
+  drawings where the first try already finds the part.
+- Scans stored as many image tiles (14-0942 Comar cap: 40 strips) no longer come out blank: the
+  "pictures cut by the crop edge" removal skips pages whose images cover most of the page, and
+  image boxes are compared in unrotated page space (rotated pages were compared wrongly; same fix
+  in the watermark / raster-grid checks). A front view that is still empty after cleanup is marked
+  NEEDS REVIEW and gets no outline (before, Claude invented a bottle outline for it).
+- Coloured zoom callouts over the part are removed in code (make2.py `brand_callout_paths` /
+  `remove_brand_callout`): a big filled shape in a strong colour overlapping the crop (Classic
+  Containers' navy disk behind the neck) plus every path in that colour near the crop (dashed circle,
+  leader lines; not the sheet frame). Only its coloured pixels and faint fringe are whitened, and
+  where it crossed the part's black lines those are redrawn black. Report key `brand_callout_px`.
+  Fixes 16 oz Imperial Round 28/400 (and the 16 oz Boston Round neck disk without relying on review).
+- Red rubber stamps on scans ("CONFIDENTIAL") are removed automatically (make2.py): when the crop is
+  mostly a raster image and has clearly red pixels (> 0.05%), those and the pale pink fringe within
+  ~6 px of them are whitened. Dark lines under the stamp (black outline, blue dimensions) stay. Report
+  key `red_stamp_px`. Vector drawings still use the review's `dropred` choice. Fixes 4oz PET Cosmo Rd.

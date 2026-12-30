@@ -122,6 +122,76 @@ def white_and_finish(img):  # img: PIL RGB of clip
         else: thr = int(a.clean)
         arr[(mn > thr) & ((mx - mn) < 60)] = 255
         img = Image.fromarray(arr.astype("uint8"))
+    # light-grey watermark behind a scanned drawing (e.g. a big faded logo): the scan's pixels show a
+    # second large tone just below the paper white. Whiten that tone (and anything lighter) when the
+    # crop is mostly a raster image; vector drawings are left alone (their grey lines can be real).
+    cover = 0.0
+    try:
+        cover = sum(((fitz.Rect(i["bbox"]) & cl).get_area() for i in p.get_image_info()), 0.0)   # unrotated
+        if cover >= 0.5 * cl.get_area():
+            arr = np.asarray(img).astype(int); mx, mn = arr.max(2), arr.min(2)
+            hist = np.bincount(mn.ravel().clip(0, 255), minlength=256)
+            paper = int(np.argmax(hist[150:])) + 150
+            band = hist[185:max(186, paper - 5)]
+            if band.size and band.max() >= 0.04 * mn.size:          # a big flat tone = watermark
+                tone = int(np.argmax(band)) + 185
+                thr = max(170, tone - 14)
+                arr[(mn > thr) & ((mx - mn) < 60)] = 255
+                img = Image.fromarray(arr.astype("uint8"))
+                report["watermark_removed"] = {"tone": tone, "paper": paper, "threshold": thr}
+    except Exception as e:
+        report["watermark_error"] = str(e)
+    # blue graph-paper grid on a scanned sheet: long, thin, light-blue straight lines. Found in the
+    # image (bluish light pixels opened with long thin kernels; big bluish areas such as a lavender
+    # bottle render are excluded because they survive a thick kernel too) and whitened.
+    try:
+        if cover >= 0.5 * cl.get_area():
+            import cv2
+            arr = np.asarray(img).astype(np.int16); r_, g_, b_ = arr[..., 0], arr[..., 1], arr[..., 2]
+            m = (((b_ - np.maximum(r_, g_)) >= 12) & (arr.min(2) >= 150)).astype(np.uint8)
+            Hh, Ww = m.shape; L = max(60, int(0.12 * min(Hh, Ww)))
+            op = lambda k: cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, k))
+            hl = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1)))
+            vl = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 15)))
+            hl = cv2.morphologyEx(hl, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (L, 1)))
+            vl = cv2.morphologyEx(vl, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, L)))
+            th, tv = op((L, 9)), op((9, L))
+            paper = (arr.min(2) >= 215).astype(np.float32)   # near-white paper (thin grid lines barely count)
+            frac = cv2.blur(paper, (41, 41))            # how much open paper is round each pixel
+            lines = ((hl & (1 - th)) | (vl & (1 - tv))).astype(np.uint8) & (frac > 0.45)
+            # the same grid line continues past text it runs behind: take every bluish pixel in the
+            # rows / columns where a long line was found (short stubs at the edges, gaps near text)
+            rows = np.where((hl & (1 - th)).sum(1) >= L)[0]; cols = np.where((vl & (1 - tv)).sum(0) >= L)[0]
+            band = np.zeros_like(m)
+            for y in rows: band[max(0, y - 2):y + 3, :] = 1
+            for x in cols: band[:, max(0, x - 2):x + 3] = 1
+            # ...but only on open paper, never inside a shaded part (its highlights can be bluish too)
+            lines |= (band & m & (1 - th) & (1 - tv) & (frac > 0.75)).astype(np.uint8)
+            if lines.sum() > 0.002 * m.size:
+                lines = cv2.dilate(lines, np.ones((3, 3), np.uint8))
+                light = arr.min(2) >= 120                       # never touch dark ink (text, arrows)
+                out = np.asarray(img).copy(); out[(lines > 0) & light] = 255
+                img = Image.fromarray(out)
+                report["raster_grid_px"] = int(((lines > 0) & light).sum())
+                if os.environ.get("GRID_DEBUG"): Image.fromarray(((lines > 0) * 255).astype(np.uint8)).save(os.environ["GRID_DEBUG"])
+    except Exception as e:
+        report["raster_grid_error"] = str(e)
+    # red rubber stamp on a scan ("CONFIDENTIAL", "APPROVED"): clear red pixels, then the pale pink
+    # fringe round them; dark lines (black part outline, blue dimensions) under the stamp stay
+    try:
+        if cover >= 0.5 * cl.get_area():
+            import cv2
+            arr = np.asarray(img).copy(); ai = arr.astype(np.int16); r_, g_, b_ = ai[..., 0], ai[..., 1], ai[..., 2]
+            red = ((r_ > 140) & (r_ - g_ > 60) & (r_ - b_ > 60)).astype(np.uint8)
+            if red.sum() > 0.0005 * red.size:
+                zone = cv2.dilate(red, np.ones((13, 13), np.uint8)) > 0
+                pinkish = (r_ - g_ > 12) & (r_ - b_ > 12) & (r_ >= 150)     # stamp ink is bright red; red over a black line is dark and stays
+                kill = zone & (pinkish | (ai.min(2) >= 150))
+                arr[kill] = 255
+                img = Image.fromarray(arr)
+                report["red_stamp_px"] = int(kill.sum())
+    except Exception as e:
+        report["red_stamp_error"] = str(e)
     if a.dropred:   # red centre/section lines and markers (VPET sheets)
         arr = np.asarray(img).astype(int); r_, g_, b_ = arr[..., 0], arr[..., 1], arr[..., 2]
         arr[((r_ > 140) & (r_ - g_ > 60) & (r_ - b_ > 60)) | ((r_ > 180) & (r_ - g_ > 18) & (r_ - b_ > 18))] = 255
@@ -247,7 +317,7 @@ if rm:
         p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED, text=fitz.PDF_REDACT_TEXT_NONE)
 report["leaders"] = len(probes); report["bubbles"] = len(leaders)
 
-def detail_callouts(page, cl):
+def detail_callouts(page, cl, strict_letter=False):
     """Detail-view callout circles (the "A" circle around a neck finish): a closed chain of line /
     curve pieces whose points all lie at one distance from a centre, with a single capital letter
     just outside. Often drawn as ~200 short segments inside a bigger path, so circles are found by
@@ -268,18 +338,221 @@ def detail_callouts(page, cl):
             cr = fitz.Rect(c[0] - R, c[1] - R, c[0] + R, c[1] + R)
             if not cr.intersects(cl): return
             lab = [w for w in words if (cr + (-40, -40, 40, 40)).contains(w) and not (cr + (5, 5, -5, -5)).contains(w)]
+            if strict_letter:      # keep-all-text runs: only a letter sitting ON the ring (labels stay)
+                lab = [w for w in lab if abs(np.hypot((w.x0 + w.x1) / 2 - c[0], (w.y0 + w.y1) / 2 - c[1]) - R) < 0.2 * R]
             if not lab: return
             segs.extend((it[1], it[-1]) if it[0] == "l" else (it[1], it[4]) for it in ch)
             for it in ch:
                 if it[0] == "c": segs.extend([(it[1], it[2]), (it[2], it[3]), (it[3], it[4])])
-            letters.append(lab[0])
+            letters.append(lab[0]); found.append(lab[0])
+        found = []
         for it in d["items"]:
             if it[0] not in ("l", "c"): close_chain(chain); chain = []; continue
             if chain and abs(chain[-1][-1].x - it[1].x) + abs(chain[-1][-1].y - it[1].y) > 0.1:
                 close_chain(chain); chain = []
             chain.append(it)
         close_chain(chain)
+        # the callout's arrowheads: short pieces of the same path right next to the letter
+        if found:
+            for it in d["items"]:
+                if it[0] != "l": continue
+                if any(all((lr + (-14, -14, 14, 14)).contains(q) for q in (it[1], it[2])) for lr in found):
+                    segs.append((it[1], it[2]))
     return segs, letters
+
+def detail_boxes(page, cl, strict_letter=False):
+    """Dashed detail box (the square "A" frame round a neck finish): four rows of short, evenly
+    spaced, axis-aligned dashes forming a rectangle, with a single capital letter next to it.
+    The dashes are often pieces inside the part's own path, so they are found by geometry.
+    Returns (dash segments [(p0, p1)], letter rects)."""
+    words = [fitz.Rect(w[:4]) for w in page.get_text("words") if re.fullmatch(r"[A-Z]", w[4])]
+    hs, vs = collections.defaultdict(list), collections.defaultdict(list)
+    H, V = [], []                       # finished runs: (fixed coord, start, end, segments)
+    for d in page.get_drawings():
+        if d.get("fill") is not None or (d.get("width") or 0) > 1.2: continue
+        dash = (d.get("dashes") or "").strip()
+        if dash and not dash.startswith("[]"):          # drawn with a dash pattern: each line is a side
+            for it in d["items"]:
+                if it[0] != "l": continue
+                p0, p1 = it[1], it[2]
+                if abs(p0.y - p1.y) < 0.2 and abs(p0.x - p1.x) >= 15:
+                    H.append((round(p0.y), min(p0.x, p1.x), max(p0.x, p1.x), [(0, 0, p0, p1)]))
+                elif abs(p0.x - p1.x) < 0.2 and abs(p0.y - p1.y) >= 15:
+                    V.append((round(p0.x), min(p0.y, p1.y), max(p0.y, p1.y), [(0, 0, p0, p1)]))
+            continue
+        for it in d["items"]:
+            if it[0] != "l": continue
+            p0, p1 = it[1], it[2]; dx, dy = abs(p1.x - p0.x), abs(p1.y - p0.y)
+            if dy < 0.2 and 1.5 <= dx <= 16: hs[round((p0.y + p1.y) / 2)].append((min(p0.x, p1.x), max(p0.x, p1.x), p0, p1))
+            elif dx < 0.2 and 1.5 <= dy <= 16: vs[round((p0.x + p1.x) / 2)].append((min(p0.y, p1.y), max(p0.y, p1.y), p0, p1))
+
+    def dashed_runs(groups):
+        runs = []                       # (fixed coord, start, end, segments)
+        for k, segs in groups.items():
+            segs.sort(key=lambda t: t[0]); cur = [segs[0]]
+            for sg in segs[1:]:
+                if 0.8 <= sg[0] - cur[-1][1] <= 12: cur.append(sg)          # real gaps between dashes
+                else:
+                    if len(cur) >= 4: runs.append((k, cur[0][0], cur[-1][1], cur))
+                    cur = [sg]
+            if len(cur) >= 4: runs.append((k, cur[0][0], cur[-1][1], cur))
+        return runs
+    H += dashed_runs(hs); V += dashed_runs(vs)
+    near = lambda a_, b_: abs(a_ - b_) <= 8
+    out_segs, letters = [], []
+    for top in H:
+        for bot in H:
+            if bot[0] - top[0] < 15 or not (near(top[1], bot[1]) and near(top[2], bot[2])): continue
+            for lf in V:
+                if not (near(lf[0], top[1]) and near(lf[1], top[0]) and near(lf[2], bot[0])): continue
+                for rt in V:
+                    if not (near(rt[0], top[2]) and near(rt[1], top[0]) and near(rt[2], bot[0])): continue
+                    box = fitz.Rect(top[1], top[0], top[2], bot[0])
+                    if not box.intersects(cl): continue
+                    lab = [w for w in words if (box + (-30, -30, 30, 30)).contains(w) and not (box + (3, 3, -3, -3)).contains(w)]
+                    if strict_letter:   # keep-all-text runs: only a letter touching the frame's edge
+                        lab = [w for w in lab if min(abs(w.x0 - box.x1), abs(w.x1 - box.x0), abs(w.y1 - box.y0), abs(w.y0 - box.y1)) < 12]
+                    if not lab: continue
+                    for run in (top, bot, lf, rt): out_segs += [(sg[2], sg[3]) for sg in run[3]]
+                    letters.append(lab[0])
+    return out_segs, letters
+
+def _ell_dist(P, e):
+    (cx, cy), (w, h), ang = e; a_, b_ = w / 2, h / 2; t = np.radians(ang)
+    x, y = P[:, 0] - cx, P[:, 1] - cy
+    xr, yr = x * np.cos(t) + y * np.sin(t), -x * np.sin(t) + y * np.cos(t)
+    return np.abs(np.sqrt((xr / a_) ** 2 + (yr / b_) ** 2) - 1) * min(a_, b_), np.arctan2(yr / b_, xr / a_)
+
+def detail_ellipses(page, cl, tries=2500):
+    """Dashed (dash-dot) oval drawn round a neck finish as a "see detail" callout: many short thin
+    pieces lying on one ellipse all the way round, with gaps between them (a solid outline has none).
+    Found by fitting ellipses to the pieces (RANSAC). Returns segments to whiten, incl. the arrowhead
+    and leader that point at the oval."""
+    P = []                     # (piece {"items": [...], "rect": Rect}, points): one dash / dot each
+    for d in page.get_drawings():
+        r = d["rect"] + (-0.5, -0.5, 0.5, 0.5)        # a dot / straight dash has an empty rect
+        if not r.intersects(cl + (-80, -80, 80, 80)): continue
+        if d.get("fill") is not None or (d.get("width") or 0) > 0.7: continue
+        chains, ch = [], []    # a path can hold many dashes / dots: split it into connected chains
+        for it in d["items"]:
+            if it[0] not in ("l", "c"):
+                if ch: chains.append(ch)
+                ch = []; continue
+            if ch and abs(ch[-1][-1].x - it[1].x) + abs(ch[-1][-1].y - it[1].y) > 0.1: chains.append(ch); ch = []
+            ch.append(it)
+        if ch: chains.append(ch)
+        for ch in chains:
+            pts = [q for it in ch for q in it[1:] if isinstance(q, fitz.Point)]
+            pr = fitz.Rect(pts[0], pts[0])
+            for q in pts[1:]: pr |= q
+            if max(pr.width, pr.height) <= 25:
+                P.append(({"items": ch, "rect": pr}, np.array([(q.x, q.y) for q in pts])))
+    if len(P) < 12: return []
+    mids = np.array([pp.mean(0) for _, pp in P]).astype(np.float32)
+    rng = np.random.default_rng(0); best = None
+    for _ in range(tries):
+        try: e = cv2.fitEllipse(mids[rng.choice(len(P), 5, replace=False)])
+        except Exception: continue
+        (cx, cy), (w, h), _ = e
+        if not (np.isfinite([cx, cy, w, h]).all() and 20 < min(w, h) and max(w, h) < 600): continue
+        n = int((_ell_dist(mids, e)[0] < 1.5).sum())
+        if best is None or n > best[1]: best = (e, n)
+    if best is None or best[1] < 12: return []
+    e = best[0]
+    inl = [i for i, (_, pp) in enumerate(P) if _ell_dist(pp, e)[0].max() < 1.5]
+    try: e = cv2.fitEllipse(np.vstack([P[i][1] for i in inl]).astype(np.float32))
+    except Exception: return []
+    inl = [i for i, (_, pp) in enumerate(P) if _ell_dist(pp, e)[0].max() < 1.5]
+    if len(inl) < 12: return []
+    angs = _ell_dist(np.vstack([P[i][1] for i in inl]), e)[1]
+    if len(np.unique(np.round(np.degrees(angs) / 10))) < 30: return []        # must go (almost) all round
+    (cx, cy), (w, h), _ = e
+    perim = np.pi * (3 * (w + h) / 2 - np.sqrt((3 * w / 2 + h / 2) * (w / 2 + 3 * h / 2)))
+    drawn = sum(np.hypot(*np.diff(P[i][1], axis=0).T).sum() for i in inl)
+    if not 0.25 < drawn / perim < 0.95: return []                               # dashed, not a solid outline
+    if not fitz.Rect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2).intersects(cl): return []
+    # the dash-dot "dots" are tiny; take any tiny piece close to the oval (the fit can drift ~2 pt)
+    small = [i for i, (d, pp) in enumerate(P) if i not in inl and max(d["rect"].width, d["rect"].height) <= 2
+             and _ell_dist(pp, e)[0].max() < 3.5]
+    segs = []
+    for i in inl + small:
+        for it in P[i][0]["items"]:
+            if it[0] == "l": segs.append((it[1], it[2]))
+            elif it[0] == "c": segs += [(it[1], it[4]), (it[1], it[2]), (it[2], it[3]), (it[3], it[4])]
+    # arrowhead touching the oval, and the leader line leaving it
+    for d in page.get_drawings():
+        r = d["rect"]
+        if d.get("fill") is None or max(r.width, r.height) > 12: continue
+        pts = np.array([(q.x, q.y) for it in d["items"] for q in it[1:] if isinstance(q, fitz.Point)])
+        if len(pts) and _ell_dist(pts, e)[0].min() < 3:
+            segs += [(it[1], it[2]) for it in d["items"] if it[0] == "l"]
+            tip = fitz.Rect(r) + (-3, -3, 3, 3)
+            for d2 in page.get_drawings():
+                for it in d2["items"]:
+                    if it[0] == "l" and (tip.contains(it[1]) or tip.contains(it[2])) and abs(it[2] - it[1]) > 4:
+                        segs.append((it[1], it[2]))
+    return segs
+
+def brand_callout_paths(page, cl):
+    """Coloured "zoom" callout over the part (Classic Containers: a navy disk behind the neck, a dashed
+    navy circle and leader lines to the detail view): a big filled shape in a strong colour that
+    overlaps the crop, plus every path in the same colour near the crop (not the sheet frame)."""
+    sat = lambda c: c is not None and len(c) == 3 and max(c) - min(c) > 0.25
+    D = page.get_drawings(); colours = []
+    for d in D:
+        f, r = d.get("fill"), d["rect"]
+        if sat(f) and r.intersects(cl) and r.get_area() >= 400 and r.width < 0.9 * cl.width + 200:
+            inside = (fitz.Rect(r) & cl).get_area()
+            if inside >= 0.1 * r.get_area(): colours.append(f)
+    if not colours: return []
+    same = lambda c: c is not None and len(c) == 3 and any(max(abs(a_ - b_) for a_, b_ in zip(c, k)) < 0.03 for k in colours)
+    big = cl + (-40, -40, 40, 40)
+    return [d for d in D if (same(d.get("fill")) or same(d.get("color"))) and (d["rect"] + (-1, -1, 1, 1)).intersects(cl)
+            and not (d["rect"].width > 1.5 * big.width and d["rect"].height > 1.5 * big.height)]
+
+def remove_brand_callout(page, img, paths):
+    """Whiten the callout's coloured pixels: its paths are drawn onto a mask and only coloured
+    (saturated) pixels inside it go, so the part's black lines and white fill drawn on top stay."""
+    mdoc = fitz.open(); mq = mdoc.new_page(width=page.mediabox.width, height=page.mediabox.height)
+    sh = mq.new_shape()
+    for d in paths:
+        for it in d["items"]:
+            if it[0] == "l": sh.draw_line(it[1], it[2])
+            elif it[0] == "c": sh.draw_bezier(it[1], it[2], it[3], it[4])
+            elif it[0] == "re": sh.draw_rect(it[1])
+            elif it[0] == "qu": sh.draw_quad(it[1])
+        sh.finish(width=(d.get("width") or 1) + 2, color=(0, 0, 0),
+                  fill=(0, 0, 0) if d.get("fill") is not None else None, closePath=d.get("closePath", False))
+    sh.commit(); mq.set_rotation(page.rotation)
+    mp = mq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
+    m = np.frombuffer(mp.samples, np.uint8).reshape(mp.height, mp.width) < 128
+    # the part's own black lines (drawn by us in black) are kept / mended where the callout crossed them
+    ids = {id(d) for d in paths}
+    pdoc = fitz.open(); pq = pdoc.new_page(width=page.mediabox.width, height=page.mediabox.height)
+    ps = pq.new_shape()
+    for d in page.get_drawings():
+        c = d.get("color")
+        if not c or len(c) != 3 or max(c) > 0.3 or not (d["rect"] + (-2, -2, 2, 2)).intersects(cl): continue
+        if any(max(abs(a_ - b_) for a_, b_ in zip(c, (q.get("fill") or q.get("color") or (9, 9, 9)))) < 0.03 for q in paths[:1]): continue
+        drew = False
+        for it in d["items"]:
+            if it[0] == "l": ps.draw_line(it[1], it[2]); drew = True
+            elif it[0] == "c": ps.draw_bezier(it[1], it[2], it[3], it[4]); drew = True
+        if drew: ps.finish(width=d.get("width") or 0.5, color=(0, 0, 0), closePath=False)
+    ps.commit(); pq.set_rotation(page.rotation)
+    pp = pq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
+    line = np.frombuffer(pp.samples, np.uint8).reshape(pp.height, pp.width)
+    arr = np.asarray(img).copy(); ai = arr.astype(np.int16)
+    h_, w_ = min(arr.shape[0], m.shape[0], line.shape[0]), min(arr.shape[1], m.shape[1], line.shape[1])
+    coloured = (ai.max(2) - ai.min(2)) > 25
+    light = ai.min(2) >= 150                               # faint fringe of the coloured shapes
+    kill = np.zeros(arr.shape[:2], bool); mend = np.zeros(arr.shape[:2], bool)
+    mm = m[:h_, :w_]; ln = line[:h_, :w_]
+    kill[:h_, :w_] = mm & (coloured[:h_, :w_] | light[:h_, :w_]) & (ln >= 250)
+    mend[:h_, :w_] = mm & coloured[:h_, :w_] & (ln < 250)
+    arr[kill] = 255
+    arr[mend] = np.repeat(ln[mend[:h_, :w_]][:, None], 3, axis=1)   # the black line as it would print
+    return Image.fromarray(arr), int(kill.sum())
 
 def whiten_segments(page, img, segs, width_px=7):
     """Whiten line pieces in the rendered image; every OTHER drawn piece and all text are drawn to a
@@ -302,7 +575,7 @@ def whiten_segments(page, img, segs, width_px=7):
             elif it[0] == "qu": sh.draw_quad(it[1]); drew = True
         if drew:
             sh.finish(width=max(d.get("width") or 0, 0.4) + 0.5, color=(0, 0, 0),
-                      fill=(0, 0, 0) if d.get("fill") is not None else None, closePath=False)
+                      fill=(0, 0, 0) if d.get("fill") is not None and min(d["fill"]) < 0.8 else None, closePath=False)
     for w in page.get_text("words"): sh.draw_rect(fitz.Rect(w[:4]) + (-1, -1, 1, 1)); sh.finish(color=None, fill=(0, 0, 0))
     sh.commit(); mq.set_rotation(page.rotation)
     mp = mq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
@@ -310,7 +583,10 @@ def whiten_segments(page, img, segs, width_px=7):
     gm = Image.new("L", img.size, 0); dg = ImageDraw.Draw(gm)
     for p0, p1 in segs:
         q0, q1 = p0 * RM, p1 * RM
-        dg.line([((q0.x - clip.x0) * S, (q0.y - clip.y0) * S), ((q1.x - clip.x0) * S, (q1.y - clip.y0) * S)], fill=255, width=width_px)
+        a0, a1 = ((q0.x - clip.x0) * S, (q0.y - clip.y0) * S), ((q1.x - clip.x0) * S, (q1.y - clip.y0) * S)
+        dg.line([a0, a1], fill=255, width=width_px)
+        rr = width_px / 2                                  # round ends: also covers dash-dot "dots"
+        for c_ in (a0, a1): dg.ellipse([c_[0] - rr, c_[1] - rr, c_[0] + rr, c_[1] + rr], fill=255)
     arr = np.asarray(img).copy()
     h_, w_ = min(arr.shape[0], other.shape[0]), min(arr.shape[1], other.shape[1])
     kill = np.zeros(arr.shape[:2], bool)
@@ -356,9 +632,13 @@ for b_ in p.get_text("dict")["blocks"]:
             cut.append((lr, txt.strip()))            # 1-3 characters: dimension labels (A, B, H, "T") stay
 # a label next to a dimension value ("CAP HEIGHT" under ".530 - .555") belongs to that dimension
 cut = [(lr, t) for lr, t in cut if not any((lr + (-6, -25, 6, 25)).intersects(n) for n in numl)]
-# pictures cut by the crop edge (a supplier logo in the title block); a page scan contains the crop
-for info in p.get_image_info():
-    ir = fitz.Rect(info["bbox"]) * dm
+# pictures cut by the crop edge (a supplier logo in the title block); a page scan contains the crop.
+# A scan stored as many tiles (14-0942: 40 strips) is the drawing itself: then nothing is removed.
+# Image boxes are in unrotated page space, like `cl`.
+_imgs = p.get_image_info()
+_img_area = sum(fitz.Rect(i["bbox"]).get_area() for i in _imgs)
+for info in (_imgs if _img_area < 0.5 * p.mediabox.get_area() else []):
+    ir = fitz.Rect(info["bbox"])
     if ir.intersects(cl) and not ir.contains(cl) and not (cl + (-0.5, -0.5, 0.5, 0.5)).contains(ir):
         p.add_redact_annot(ir & cl, fill=None)
         p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
@@ -369,12 +649,19 @@ if cut:
     p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE, text=fitz.PDF_REDACT_TEXT_REMOVE)
     report["cut_text_lines"] = [t for _, t in cut][:20]
 
-csegs, cletters = ([], []) if a.keepall else detail_callouts(p, cl)
+# detail circles go also when all text is kept (e.g. after a "lost values" review round); then only a
+# letter sitting on the ring is removed, so dimension labels such as "E (@ midpoint)" stay
+csegs, cletters = detail_callouts(p, cl, strict_letter=a.keepall)
+bsegs, bletters = detail_boxes(p, cl, strict_letter=a.keepall)       # dashed square "A" frames
+report["detail_boxes"] = len(bletters)
+esegs = detail_ellipses(p, cl)                                         # dashed "see detail" ovals
+report["detail_ovals"] = int(bool(esegs)); bsegs = bsegs + esegs
+csegs, cletters = csegs + bsegs, cletters + bletters
 if cletters:                                   # the letter next to the circle is real text: redact it
     for wr in cletters: p.add_redact_annot(wr + (-0.5, -0.5, 0.5, 0.5), fill=None)
     p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                        text=fitz.PDF_REDACT_TEXT_REMOVE)
-report["detail_circles"] = len(cletters)
+report["detail_circles"] = len(cletters) - len(bletters)
 
 if a.strip:
     touch_one_by_one(p, safe_probes(p, [fitz.Rect(*map(float, b.split(","))) * dm for b in a.strip.split(";")]), text=True)
@@ -398,28 +685,42 @@ report["grid_lines"] = len(grid)
 pix = p.get_pixmap(dpi=DPI, clip=clip, annots=False)   # stamps, sticky notes, ink marks are not the drawing
 img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
 if csegs: img = whiten_segments(p, img, csegs)
+_bc = brand_callout_paths(p, cl)
+if _bc:
+    img, _n = remove_brand_callout(p, img, _bc); report["brand_callout_px"] = _n
 if grid:
     # The grid often sits in a reusable PDF block that redaction can't reach, so it is whitened in
     # the image. Every OTHER path and all text are drawn onto a mask first; grid pixels under that
     # mask stay, so dimension lines and the part are never cut where the grid crossed them.
+    # White / very light fills (background panels, a white-filled part silhouette) protect nothing.
     gset = {(round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)) for r in grid}
     mdoc = fitz.open(); mq = mdoc.new_page(width=p.mediabox.width, height=p.mediabox.height)
     sh = mq.new_shape()
+    darkdoc = fitz.open(); dq = darkdoc.new_page(width=p.mediabox.width, height=p.mediabox.height)
+    dsh = dq.new_shape()                       # protectors drawn in near-black only (see below)
     for d in p.get_drawings():
         r = d["rect"]
         if (round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)) in gset: continue
         if not (r + (-2, -2, 2, 2)).intersects(cl): continue
+        if d.get("color") and max(d["color"]) < 0.3 and d.get("fill") is None:
+            for it in d["items"]:
+                if it[0] == "l": dsh.draw_line(it[1], it[2])
+                elif it[0] == "c": dsh.draw_bezier(it[1], it[2], it[3], it[4])
+            dsh.finish(width=max(d.get("width") or 0, 0.4) + 0.5, color=(0, 0, 0), closePath=False)
         for it in d["items"]:
             if it[0] == "l": sh.draw_line(it[1], it[2])
             elif it[0] == "c": sh.draw_bezier(it[1], it[2], it[3], it[4])
             elif it[0] == "re": sh.draw_rect(it[1])
             elif it[0] == "qu": sh.draw_quad(it[1])
         sh.finish(width=max(d.get("width") or 0, 0.4) + 0.5, color=(0, 0, 0),
-                  fill=(0, 0, 0) if d.get("fill") is not None else None, closePath=d.get("closePath", False))
+                  fill=(0, 0, 0) if d.get("fill") is not None and min(d["fill"]) < 0.8 else None, closePath=d.get("closePath", False))
     for w in p.get_text("words"): sh.draw_rect(fitz.Rect(w[:4]) + (-1, -1, 1, 1)); sh.finish(color=None, fill=(0, 0, 0))
     sh.commit(); mq.set_rotation(p.rotation)
     mp = mq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
     other = np.frombuffer(mp.samples, np.uint8).reshape(mp.height, mp.width) < 128
+    dsh.commit(); dq.set_rotation(p.rotation)
+    dmp = dq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
+    dark_other = np.frombuffer(dmp.samples, np.uint8).reshape(dmp.height, dmp.width) < 128
     gm = Image.new("L", img.size, 0); dg = ImageDraw.Draw(gm)
     for r in grid:
         rr = r * RM
@@ -428,6 +729,11 @@ if grid:
     h_, w_ = min(arr.shape[0], other.shape[0]), min(arr.shape[1], other.shape[1])
     kill = np.zeros(arr.shape[:2], bool)
     kill[:h_, :w_] = (np.asarray(gm)[:h_, :w_] > 0) & ~other[:h_, :w_]
+    # light-grey grid pixels beside a BLACK protecting line (a neighbouring view's line that edge
+    # cleanup removes later) go too; the black line's own pixels are dark and stay. Grey lines
+    # (e.g. grey dimension lines running along a grid line) keep their full protection.
+    ai = arr.astype(np.int16); lightgrey = (ai.min(2) >= 150) & ((ai.max(2) - ai.min(2)) < 30)
+    kill[:h_, :w_] |= (np.asarray(gm)[:h_, :w_] > 0) & lightgrey[:h_, :w_] & dark_other[:h_, :w_] & ~(other & ~dark_other)[:h_, :w_]
     arr[kill] = 255
     img = Image.fromarray(arr)
 

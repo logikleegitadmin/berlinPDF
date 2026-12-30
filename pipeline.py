@@ -595,6 +595,17 @@ def process(pdf, out, reuse_dirs):
         rep["error"] = str(e); return rep
 
     rep["_t_outline_start"] = time.time()
+    # a blank front view (everything erased) must never get an invented outline
+    try:
+        import numpy as _np
+        from PIL import Image as _Im
+        _g = _np.asarray(_Im.open(front).convert("L"))
+        if (_g < 128).mean() < 0.002:
+            rep["needs_human"] = "front view is empty (nothing left after cleanup)"
+            rep["outline"] = "skipped: empty front view"; step("front view: EMPTY -> no outline, marked NEEDS REVIEW")
+            return rep
+    except Exception:
+        pass
     if NO_OUTLINE:                                               # --no-outline: front view only
         rep["outline"] = "skipped"; return rep
     # 3. outline: vector (made by make2) -> automatic raster -> Claude trace; always checked
