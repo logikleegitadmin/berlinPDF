@@ -31,7 +31,7 @@ Run:  python worker.py            (long-running; scale one replica per Event Hub
       python worker.py --ids ids.txt [--out local_out] [--type supplieritem]
                                   (LOCAL TESTING: entity ids; each fetched from Syndigo and processed)
 """
-import fnmatch, json, logging, os, re, shutil, subprocess, sys, tempfile, time
+import fnmatch, json, logging, os, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from urllib.parse import urlparse, unquote
 
@@ -285,10 +285,16 @@ def table_rows(ev, session=None):
 
 
 PROGRESS_TAG = ""            # e.g. "p1 #0" while an Event Hub event is processed
+_TL = threading.local()      # per-thread tag when inbox files are processed in parallel
+LOCK = threading.Lock()      # shared files and totals (cost log, processing log, run totals)
+
+def current_tag():
+    return getattr(_TL, "tag", None) or PROGRESS_TAG
 
 def progress(msg):
     """One short console line per step, so a long-running event is never silent."""
-    print(f"   [{time.strftime('%H:%M:%S')}]{' ' + PROGRESS_TAG if PROGRESS_TAG else ''} {msg}", flush=True)
+    t = current_tag()
+    print(f"   [{time.strftime('%H:%M:%S')}]{' ' + t if t else ''} {msg}", flush=True)
 
 def parse_message(body):
     body = body.strip()
@@ -349,7 +355,9 @@ def run_pipeline(pdf, work, extra=()):
     deadline = t0 + int(os.environ.get("PIPELINE_TIMEOUT", "1800"))
     for line in p.stdout:
         tail.append(line)
-        if line.strip() and not line.startswith("Legal language written to"): print("   " + line.rstrip(), flush=True)
+        if line.strip() and not line.startswith("Legal language written to"):
+            short = getattr(_TL, "short", "")                 # parallel runs: say which file a line is for
+            print("   " + (f"{short} | " if short else "") + line.rstrip(), flush=True)
         if time.time() > deadline: p.kill(); raise RuntimeError("pipeline timed out")
     p.wait()
     if p.returncode: raise RuntimeError("pipeline failed: " + "".join(tail)[-1500:])
@@ -377,15 +385,16 @@ def keep_costs(out):
     if not COST_LOG or not src.exists(): return
     lines = src.read_text(encoding="utf-8").splitlines()
     if not lines: return
-    dest = Path(COST_LOG); dest.parent.mkdir(parents=True, exist_ok=True)
-    new = not dest.exists()
-    with open(dest, "a", encoding="utf-8") as f:
-        f.write("\n".join(lines if new else lines[1:]) + "\n")
+    with LOCK:
+        dest = Path(COST_LOG); dest.parent.mkdir(parents=True, exist_ok=True)
+        new = not dest.exists()
+        with open(dest, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines if new else lines[1:]) + "\n")
 
 def cost_line(rep):
     c = rep.get("cost_usd") or {}; s = rep.get("seconds") or {}
     usd = sum(v for k, v in c.items() if k != "calls" and isinstance(v, (int, float)))
-    RUN["files"] += 1; RUN["usd"] += usd; RUN["sec"] += rep.get("worker_seconds", 0) or 0
+    with LOCK: RUN["files"] += 1; RUN["usd"] += usd; RUN["sec"] += rep.get("worker_seconds", 0) or 0
     return (f"cost ${usd:.3f} (front ${c.get('front_view', 0):.3f}, outline ${c.get('outline', 0):.3f}, "
             f"legal ${c.get('legal', 0):.3f}, {c.get('calls', 0)} calls) | time {rep.get('worker_seconds', 0):.0f}s "
             f"(pipeline {s.get('total', 0):.0f}s)")
@@ -446,7 +455,7 @@ CT = {".pdf": "application/pdf", ".svg": "image/svg+xml", ".jpg": "image/jpeg", 
 
 def upload(container, path_or_bytes, blob_name):
     from azure.storage.blob import ContentSettings
-    if not blob_name.endswith("result.json"): print(f"   uploaded {container.container_name}/{blob_name}", flush=True)
+    if not blob_name.endswith("result.json"): progress(f"uploaded {container.container_name}/{blob_name}")
     ext = Path(blob_name).suffix.lower()
     data = path_or_bytes if isinstance(path_or_bytes, (bytes, str)) else open(path_or_bytes, "rb")
     try:
@@ -469,7 +478,7 @@ def record_processing(r, seconds, container, uploader):
     steps = {k: c.get(k) for k in ("front_view", "outline", "legal")}
     row = {
         "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "source": PROGRESS_TAG or None,
+        "source": current_tag() or None,
         "entity_type": r.get("entity_type"), "entity_id": r.get("id"),
         "item_id": r.get("name") or r.get("id") or "(unreadable message)",
         "description": r.get("description"),
@@ -484,12 +493,14 @@ def record_processing(r, seconds, container, uploader):
         "claude_calls": c.get("calls"),
         "files": r.get("files") or [],
     }
-    lp = Path(PROCESSING_LOG); lp.parent.mkdir(parents=True, exist_ok=True)
-    with open(lp, "a", encoding="utf-8") as f: f.write(json.dumps(row, ensure_ascii=False) + "\n")
     import report
-    page = report.write_report(lp, os.environ.get("REPORT_HTML") or lp.with_name("processing_report.html"))
+    with LOCK:                                   # one thread at a time writes the log and the page
+        lp = Path(PROCESSING_LOG); lp.parent.mkdir(parents=True, exist_ok=True)
+        with open(lp, "a", encoding="utf-8") as f: f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        page = report.write_report(lp, os.environ.get("REPORT_HTML") or lp.with_name("processing_report.html"))
+        page_bytes = page.read_bytes()
     if REPORT_BLOB and container is not None and not getattr(uploader, "local", False):
-        upload(container, page.read_bytes(), REPORT_BLOB)
+        upload(container, page_bytes, REPORT_BLOB)
 
 def handle(body, container, uploader=upload):
     t0 = time.time()
@@ -810,52 +821,76 @@ def move_blob(c, src, dest_prefix, data):
     c.delete_blob(src)
     return dest
 
+INBOX_WORKERS = max(1, int(os.environ.get("INBOX_WORKERS", "5")))   # inbox files processed at the same time
+
 def run_inbox(out_dir=None, single_pass=False):
     """Watch <INBOX_PREFIX> (default PDFExport/) in the inbox container: process each file like an
     Event Hub message, then move it to Archive/ (all ok) or Failed/ (any message failed).
-    Files already under Archive/ or Failed/ are ignored."""
-    global PROGRESS_TAG
+    Files already under Archive/ or Failed/ are ignored. Up to INBOX_WORKERS files (default 5) are
+    processed in parallel; a file being processed is never picked up a second time."""
+    from concurrent.futures import ThreadPoolExecutor
     inbox = inbox_container()
     if out_dir: container, uploader = None, local_uploader(out_dir)
     else: container, uploader = blob_container(), upload
-    log.info("watching inbox %s/%s every %ss; done -> %s, failed -> %s",
-             inbox.url.split("?")[0], INBOX_PREFIX, POLL_SECONDS, ARCHIVE_PREFIX, FAILED_PREFIX_IN)
+    log.info("watching inbox %s/%s every %ss with %d parallel worker(s); done -> %s, failed -> %s",
+             inbox.url.split("?")[0], INBOX_PREFIX, POLL_SECONDS, INBOX_WORKERS, ARCHIVE_PREFIX, FAILED_PREFIX_IN)
+    busy = set(); busy_lock = threading.Lock()
+
+    def one_file(name):
+        fname = name.split("/")[-1]
+        _TL.tag = fname
+        _TL.short = (fname[:8] if INBOX_WORKERS > 1 else "")
+        data = None
+        try:
+            data = inbox.download_blob(name).readall()
+            msgs = inbox_messages(name, data)
+            progress(f"inbox file {name}: {len(msgs)} message(s)")
+            statuses = []
+            for k, body in enumerate(msgs, 1):
+                if len(msgs) > 1: _TL.tag = f"{fname} [{k}/{len(msgs)}]"
+                r = handle(body, container, uploader)
+                rep = r.get("report") or {}
+                statuses.append(r.get("status"))
+                print(f"{current_tag()}: {r.get('status')}  {r.get('name', '')}  {cost_line(rep) if rep else ''}  "
+                      f"{r.get('error', '')}", flush=True)
+            _TL.tag = fname
+            ok = msgs and all(s != "failed" for s in statuses)
+            dest = move_blob(inbox, name, ARCHIVE_PREFIX if ok else FAILED_PREFIX_IN, data)
+            progress(f"moved to {dest}")
+        except Exception as e:
+            log.error("inbox file %s: %s: %s", name, type(e).__name__, str(e)[:500])
+            if data is not None:                      # read but unusable: park it in Failed/
+                try:
+                    dest = move_blob(inbox, name, FAILED_PREFIX_IN, data); progress(f"moved to {dest}")
+                except Exception as e2:
+                    log.error("could not move %s: %s", name, e2)   # left in place; next pass retries
+        finally:
+            _TL.tag = None; _TL.short = ""
+            with busy_lock: busy.discard(name)
+
+    pool = ThreadPoolExecutor(max_workers=INBOX_WORKERS, thread_name_prefix="inbox")
     try:
         while True:
-            names = sorted(b.name for b in inbox.list_blobs(name_starts_with=INBOX_PREFIX)
-                           if not b.name.endswith("/") and not b.name.startswith((ARCHIVE_PREFIX, FAILED_PREFIX_IN))
-                           and (b.size or 0) > 0)
+            try:
+                names = sorted(b.name for b in inbox.list_blobs(name_starts_with=INBOX_PREFIX)
+                               if not b.name.endswith("/") and not b.name.startswith((ARCHIVE_PREFIX, FAILED_PREFIX_IN))
+                               and (b.size or 0) > 0)
+            except Exception as e:
+                log.error("could not list the inbox: %s: %s", type(e).__name__, str(e)[:300]); names = []
+            futures = []
             for name in names:
-                PROGRESS_TAG = name.split("/")[-1]
-                data = None
-                try:
-                    data = inbox.download_blob(name).readall()
-                    msgs = inbox_messages(name, data)
-                    progress(f"inbox file {name}: {len(msgs)} message(s)")
-                    statuses = []
-                    for k, body in enumerate(msgs, 1):
-                        if len(msgs) > 1: PROGRESS_TAG = f"{name.split('/')[-1]} [{k}/{len(msgs)}]"
-                        r = handle(body, container, uploader)
-                        rep = r.get("report") or {}
-                        statuses.append(r.get("status"))
-                        print(f"{PROGRESS_TAG}: {r.get('status')}  {r.get('name', '')}  {cost_line(rep) if rep else ''}  "
-                              f"{r.get('error', '')}", flush=True)
-                    ok = msgs and all(s != "failed" for s in statuses)
-                    dest = move_blob(inbox, name, ARCHIVE_PREFIX if ok else FAILED_PREFIX_IN, data)
-                    progress(f"moved to {dest}")
-                except Exception as e:
-                    log.error("inbox file %s: %s: %s", name, type(e).__name__, str(e)[:500])
-                    if data is not None:                      # read but unusable: park it in Failed/
-                        try:
-                            dest = move_blob(inbox, name, FAILED_PREFIX_IN, data); progress(f"moved to {dest}")
-                        except Exception as e2:
-                            log.error("could not move %s: %s", name, e2)   # left in place; next pass retries
-            PROGRESS_TAG = ""
-            if single_pass: break
-            time.sleep(POLL_SECONDS)
+                with busy_lock:
+                    if name in busy or (len(busy) >= INBOX_WORKERS and not single_pass): continue   # running / all busy
+                    busy.add(name)
+                futures.append(pool.submit(one_file, name))
+            if single_pass:
+                for f in futures: f.result()
+                break
+            time.sleep(POLL_SECONDS if not futures else min(POLL_SECONDS, 10))
     except KeyboardInterrupt:
         pass
     finally:
+        pool.shutdown(wait=True)
         run_totals()
 
 

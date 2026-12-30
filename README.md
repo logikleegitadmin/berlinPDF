@@ -368,3 +368,7 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   `crop_grown`. Fixes bases cut off when the crop stopped above a section-line arrow (B10440600).
 - Edge cleanup keeps long lines that meet a crop edge end-on (dimension lines running to the crop
   bottom); only lines running along an edge are treated as frame/border rules.
+- Inbox mode processes up to `INBOX_WORKERS` files at the same time (default 5). A file being
+  processed is never picked up twice; the cost log, processing log and HTML report are written by
+  one thread at a time; pipeline log lines carry the first 8 characters of their inbox file name
+  (`ba254655 | ...`) so parallel runs can be told apart. `INBOX_WORKERS=1` = one at a time as before.

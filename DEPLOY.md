@@ -154,3 +154,55 @@ Each processed item is appended to `processing_log.jsonl` in the pipeline folder
   `http://<vm-ip>:8080/` from inside the company network (port 8080 must be allowed; no login,
   so keep it internal).
 Add `processing_log.jsonl` and `processing_report.html` to `.gitignore`.
+
+## Azure Linux VM install (no Docker) - as used for UAT
+Ubuntu 24.04 (Python 3.12). One folder, `.env` and service per environment:
+UAT `/opt/berlin-pipeline/uat` + `berlin-pipeline-uat`, PROD `/opt/berlin-pipeline/prod` + `berlin-pipeline-prod`.
+Each environment must read its OWN inbox (`PDFExport`): two workers on one inbox grab the same files.
+
+Do NOT install `tesseract-ocr` (decision 29 Dec 2026): it is optional (OCR hint for the legal step
+on pages without a text layer), was never used on the tested Mac setup, and its multi-threaded mode
+stalled for minutes per page on the VM. Without it the pipeline skips OCR and Claude reads the page image.
+
+```bash
+# network check: any HTTP line is fine
+curl -sI https://api.anthropic.com | head -1
+curl -sI https://berlinpackagingfs3.syndigo.com | head -1
+# code (private GitHub repo; read-only token as the password)
+sudo apt update && sudo apt install -y git python3-venv fonts-dejavu-core
+sudo mkdir -p /opt/berlin-pipeline/prod && sudo chown $USER /opt/berlin-pipeline/prod
+git clone https://github.com/logikleegitadmin/berlinPDF.git /opt/berlin-pipeline/prod
+cd /opt/berlin-pipeline/prod
+python3 -m venv venv && venv/bin/pip install -r requirements.txt
+nano .env                                   # environment's own settings; never from Git
+id berlin || sudo useradd -r -s /usr/sbin/nologin berlin
+sudo chown -R berlin:berlin /opt/berlin-pipeline/prod && sudo chmod 600 .env
+sudo -u berlin venv/bin/python worker.py --inbox --single-pass    # test with one file in PDFExport
+```
+Service `/etc/systemd/system/berlin-pipeline-prod.service`:
+```ini
+[Unit]
+Description=Berlin tech-spec pipeline (PROD)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=berlin
+WorkingDirectory=/opt/berlin-pipeline/prod
+ExecStart=/opt/berlin-pipeline/prod/venv/bin/python worker.py
+Restart=always
+RestartSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+```
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now berlin-pipeline-prod
+sudo journalctl -u berlin-pipeline-prod -f
+# update: cd /opt/berlin-pipeline/prod && sudo -u berlin git pull && sudo systemctl restart berlin-pipeline-prod
+```
+
+## Parallel processing
+`INBOX_WORKERS` (default 5) inbox files are processed at once. One file peaks at ~0.7 GB of memory,
+so 5 need ~3-4 GB free; check the VM with `nproc` and `free -h` and lower the number if needed.
