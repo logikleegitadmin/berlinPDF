@@ -353,3 +353,9 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
 - Spec-sheet table numbers are rounded to `TABLE_DECIMALS` places (default 2) for every row,
   standard and combination (69.1896 -> 69.19, 2.724 -> 2.72); trailing zeros dropped (16.00 -> 16).
   Text, whole numbers and codes like 3923.30.0090 are unchanged. `TABLE_DECIMALS=-1` turns it off.
+- Spec sheet header: the logo is drawn without the white margin inside its image file (same size and
+  place), and the product description starts `LOGO_GAP` = 8 pt after the logo (gap was ~25 pt).
+- Spec sheet header: the product description is top-aligned with the logo (top of its capital
+  letters level with the top of the visible logo; `TITLE_LIFT` fine-tunes it).
+- Spec sheet table: the RETAIL PRODUCT ID row now has the same height and font size (7 pt) as the
+  other rows (was 32 pt high, 8 pt); it keeps its grey fill and bold text.

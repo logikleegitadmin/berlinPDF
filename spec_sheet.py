@@ -101,6 +101,8 @@ def sentence_case(text, names=()):
         if n and len(n) > 2: s = re.sub(re.escape(n), n, s, flags=re.I)
     return s
 
+TITLE_LIFT = 3.5     # pt the description box is raised so capitals line up with the logo top
+LOGO_GAP = 8         # space between the logo and the product description (pt)
 BORDER_W = 0.75      # one line thickness for the drawing frame and every table border
 
 def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_ROW, fields=FIELDS, qr_url=QR_URL,
@@ -115,9 +117,22 @@ def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_RO
     fx0, fx1 = M, tx0 - 10                             # drawing frame
 
     # --- header: logo + description
+    title_x, title_y = M + 60, 26
     if LOGO.exists():
-        p.insert_image(fitz.Rect(M - 4, 14, M + 50, 58), filename=str(LOGO), keep_proportion=True)
-    fit_text(p, fitz.Rect(M + 60, 26, tx0 - 20, 58), title, "helv", 9.6, DARK)
+        # the logo file has a white margin round it: draw only the visible logo (same size and
+        # place as before) and start the description LOGO_GAP pt after its right edge
+        from PIL import Image
+        im = Image.open(LOGO).convert("RGB"); w, h = im.size
+        box = fitz.Rect(M - 4, 14, M + 50, 58); s = min(box.width / w, box.height / h)
+        ox, oy = box.x0 + (box.width - w * s) / 2, box.y0 + (box.height - h * s) / 2
+        bb = Image.eval(im.convert("L"), lambda v: 255 if v < 235 else 0).getbbox() or (0, 0, w, h)
+        r = fitz.Rect(ox + bb[0] * s, oy + bb[1] * s, ox + bb[2] * s, oy + bb[3] * s)
+        buf = io.BytesIO(); im.crop(bb).save(buf, "PNG")
+        p.insert_image(r, stream=buf.getvalue())
+        title_x, title_y = r.x1 + LOGO_GAP, r.y0
+    # description box starts at the top of the visible logo; the small lift puts the top of the
+    # capital letters level with the top of the logo (textbox lines start with some headroom)
+    fit_text(p, fitz.Rect(title_x, title_y - TITLE_LIFT, tx0 - 20, 60), title, "helv", 9.6, DARK)
 
     # --- top right: web / phone + QR
     qr = fitz.Rect(W - M - 26, 22, W - M, 48)
@@ -140,24 +155,29 @@ def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_RO
 
     # --- attribute table
     rows = [header] + list(fields)
-    head_h = 32
-    row_h = (frame_bottom - top - head_h) / max(len(FIELDS), len(rows) - 1)   # short tables keep the design's row height
+    # the RETAIL PRODUCT ID row is a normal-height row (same height and font size as the others);
+    # it keeps its light grey fill and bold text
+    row_h = (frame_bottom - top) / max(len(FIELDS) + 1, len(rows))   # short tables keep the design's row height
+    head_h = row_h
     hr = fitz.Rect(tx0, top, W - M, top + head_h)
     p.draw_rect(hr, color=None, fill=HEAD_FILL)                       # header fill, border drawn below
     p.draw_rect(fitz.Rect(tx0, top, W - M, frame_bottom), color=GREY_LINE, width=BORDER_W)   # whole table outline
     p.draw_line(fitz.Point(tx0, top + head_h), fitz.Point(W - M, top + head_h), color=GREY_LINE, width=BORDER_W)
     lab_x, val_x = tx0 + 9, tx0 + 104
-    p.insert_textbox(fitz.Rect(lab_x, hr.y0 + 11, val_x - 4, hr.y1), header[0], fontname="hebo", fontsize=8, color=DARK)
-    p.insert_textbox(fitz.Rect(val_x, hr.y0 + 11, W - M - 6, hr.y1), header[1], fontname="hebo", fontsize=8, color=DARK)
+
+    def cell(y0, k, v, font):
+        cell_y = y0 + (row_h - 9) / 2
+        fit_text(p, fitz.Rect(lab_x, cell_y - (4 if len(str(k)) > 24 else 0), val_x - 4, y0 + row_h), str(k),
+                 font, 7, (0, 0, 0), min_size=5)                  # labels come from configuration
+        fit_text(p, fitz.Rect(val_x, cell_y - (4 if len(str(v)) > 22 else 0), W - M - 6, y0 + row_h), str(v),
+                 font, 7, (0, 0, 0), min_size=5)
+
+    cell(top, header[0], header[1], "hebo")
     for i, (k, v) in enumerate(fields):
         y0 = top + head_h + i * row_h
         if i % 2 == 1:
             p.draw_rect(fitz.Rect(tx0 + 0.4, y0, W - M - 0.4, y0 + row_h), color=None, fill=ROW_FILL)
-        cell_y = y0 + (row_h - 9) / 2
-        fit_text(p, fitz.Rect(lab_x, cell_y - (4 if len(str(k)) > 24 else 0), val_x - 4, y0 + row_h), str(k),
-                 "helv", 7, (0, 0, 0), min_size=5)                 # labels now come from configuration
-        fit_text(p, fitz.Rect(val_x, cell_y - (4 if len(str(v)) > 22 else 0), W - M - 6, y0 + row_h), str(v),
-                 "helv", 7, (0, 0, 0), min_size=5)
+        cell(y0, k, v, "helv")
 
     # --- legal text at the bottom
     extra = [sentence_case(t.strip(), names) for t in legal_texts if t and t.strip()]   # ALL CAPS -> sentence case
