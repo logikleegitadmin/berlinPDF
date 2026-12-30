@@ -359,3 +359,4 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   letters level with the top of the visible logo; `TITLE_LIFT` fine-tunes it).
 - Spec sheet table: the RETAIL PRODUCT ID row now has the same height and font size (7 pt) as the
   other rows (was 32 pt high, 8 pt); it keeps its grey fill and bold text.
+- Spec sheet: the drawing frame has square corners (was slightly rounded), matching the table.

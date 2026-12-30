@@ -143,7 +143,7 @@ def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_RO
 
     # --- drawing frame + front view
     frame = fitz.Rect(fx0, top, fx1, frame_bottom)
-    p.draw_rect(frame, color=GREY_LINE, width=BORDER_W, radius=0.01)
+    p.draw_rect(frame, color=GREY_LINE, width=BORDER_W)          # square corners, like the table
     if front_jpg and os.path.exists(front_jpg):
         im = cv2.imread(str(front_jpg)); h, w = im.shape[:2]
         box = frame + (18, 18, -18, -18)
