@@ -360,5 +360,11 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
 - Spec sheet table: the RETAIL PRODUCT ID row now has the same height and font size (7 pt) as the
   other rows (was 32 pt high, 8 pt); it keeps its grey fill and bold text.
 - Spec sheet: the drawing frame has square corners (was slightly rounded), matching the table.
-- Spec sheet table: first row label is "Retail Product Id" (was "RETAIL PRODUCT ID"); set in
+- Spec sheet table: first row label is "Retail Product ID" (was "RETAIL PRODUCT ID"); set in
   `HEADER_ROW` in spec_sheet.py.
+- Front view crop guard (make2.py): if the crop box slices through the part's own outline near an
+  edge, that side grows to take in the whole outline (at most 12% of the box; only outlines that are
+  mostly inside the box, so the sheet frame and neighbouring views never count). Report key
+  `crop_grown`. Fixes bases cut off when the crop stopped above a section-line arrow (B10440600).
+- Edge cleanup keeps long lines that meet a crop edge end-on (dimension lines running to the crop
+  bottom); only lines running along an edge are treated as frame/border rules.

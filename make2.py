@@ -40,6 +40,10 @@ def drop_border_bits(img):
         if any(x < kx1 + 6 and x + w > kx0 - 6 and y < ky1 + 6 and y + h > ky0 - 6 for kx0, ky0, kx1, ky1 in KEEPPIX): continue
         small = w < 0.6 * mw and h < 0.6 * mh
         thin = min(w, h) < 20 and max(w, h) > 0.5 * max(W, H)      # frame / border rules
+        # a frame rule runs ALONG the edge it touches; a long line that only meets an edge end-on
+        # (a dimension line running down to the crop bottom) is kept
+        along = (h >= w and (x <= m or x + w >= W - m)) or (w > h and (y <= m or y + h >= H - m))
+        if thin and not small and not along: continue
         if (x <= m or y <= m or x + w >= W - m or y + h >= H - m) and (small or thin):
             arr[(lab == k) & (ink > 0)] = 255; removed += 1
     report["border_removed"] = removed
@@ -136,6 +140,28 @@ def white_and_finish(img):  # img: PIL RGB of clip
 
 # ---------- Front View ----------
 doc = fitz.open(a.pdf); p = doc[a.page - 1]; dm = p.derotation_matrix; cl = clip * dm
+# never cut the part: when the crop box slices through the part's own outline near an edge (e.g. the
+# bottom stopped just above the base to avoid a section-line arrow), grow that side to take in the
+# whole outline. Only small growth (GROW_MAX of the box size) so a neighbouring view is never pulled in.
+GROW_MAX = 0.12
+try:
+    g = fitz.Rect(cl)
+    for d in part_paths(p):
+        r = d["rect"]
+        if not r.intersects(cl) or r.width * r.height < 0.05 * cl.width * cl.height: continue
+        inside = fitz.Rect(r) & cl                       # mostly inside the box = this view's outline
+        if inside.width * inside.height < 0.6 * r.width * r.height: continue   # (not the sheet frame or a neighbour)
+        g |= r + (-2, -2, 2, 2)
+    lim_x, lim_y = GROW_MAX * cl.width, GROW_MAX * cl.height
+    new = fitz.Rect(cl.x0 - min(max(cl.x0 - g.x0, 0), lim_x) if cl.x0 - g.x0 <= lim_x else cl.x0,
+                    cl.y0 - min(max(cl.y0 - g.y0, 0), lim_y) if cl.y0 - g.y0 <= lim_y else cl.y0,
+                    cl.x1 + min(max(g.x1 - cl.x1, 0), lim_x) if g.x1 - cl.x1 <= lim_x else cl.x1,
+                    cl.y1 + min(max(g.y1 - cl.y1, 0), lim_y) if g.y1 - cl.y1 <= lim_y else cl.y1)
+    if new != cl:
+        report["crop_grown"] = [round(v, 1) for v in (cl.x0 - new.x0, cl.y0 - new.y0, new.x1 - cl.x1, new.y1 - cl.y1)]
+        cl = new; clip = cl * p.rotation_matrix; clip.normalize()
+except Exception as e:
+    report["crop_grow_error"] = str(e)
 RM = p.rotation_matrix
 nvec = sum(len(d["items"]) for d in p.get_drawings() if (d["rect"] + (-1,-1,1,1)).intersects(cl))
 if nvec < 30: a.keepall = True   # scanned/raster sheet: text layer is OCR over the image, leave it alone
