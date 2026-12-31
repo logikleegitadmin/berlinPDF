@@ -58,6 +58,36 @@ if a.art:
         keep = (cv2.dilate(keep & (1 - solid), np.ones((3, 3), np.uint8)) > 0)   # thin lines only, not filled shapes
         region = im[Y0:Y1, X0:X1]; region[~keep] = 255
 
+# an erase on a shaded render (B2581F: grey glass jar) left white holes: where the area around a
+# whitened spot is mostly shaded, not paper, refill the spot from its surroundings instead
+_er = ((im.min(2) == 255) & (before.min(2) < 250)).astype(np.uint8)
+if _er.any():
+    _er = cv2.morphologyEx(_er, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    _g = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY); _fill = np.zeros_like(_er)
+    _n, _lab, _st, _ = cv2.connectedComponentsWithStats(_er)
+    for _k in range(1, _n):
+        x_, y_, w_, h_, _ = _st[_k]; m_ = 12
+        sl = (slice(max(0, y_ - m_), y_ + h_ + m_), slice(max(0, x_ - m_), x_ + w_ + m_))
+        comp = (_lab[sl] == _k).astype(np.uint8)
+        ring = (cv2.dilate(comp, np.ones((15, 15), np.uint8)) > 0) & (_er[sl] == 0)
+        if ring.sum() and (_g[sl][ring] < 235).mean() > 0.5:       # shaded surroundings
+            _fill[sl][comp > 0] = 1
+    if _fill.any():
+        # the shaded part's silhouette (before erasing): refill only inside it, from its own pixels, so
+        # paper white does not bleed in; then redraw its edge where an erase box crossed it
+        sh = cv2.morphologyEx((_g < 235).astype(np.uint8), cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+        sh = cv2.morphologyEx(sh, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        _n2, _l2, _s2, _ = cv2.connectedComponentsWithStats(sh)
+        part = np.zeros_like(sh)
+        for _k in range(1, _n2):
+            if (_fill & (_l2 == _k)).any(): part |= (_l2 == _k).astype(np.uint8)
+        hole = (_fill & part).astype(np.uint8)
+        src_mask = (hole | (1 - part)).astype(np.uint8) * 255        # paper is not a source
+        filled = cv2.inpaint(im, src_mask, 7, cv2.INPAINT_TELEA)
+        im[hole > 0] = filled[hole > 0]
+        edge = (part - cv2.erode(part, np.ones((5, 5), np.uint8))) & cv2.dilate(_fill, np.ones((9, 9), np.uint8))
+        im[edge > 0] = 40
+        print(f"refilled {int(hole.sum())} px on a shaded part")
 im[KEEP] = before[KEEP]                              # undo any erase on the part outline
 
 if a.autodecolor and not a.decolor:

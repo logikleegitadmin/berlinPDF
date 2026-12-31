@@ -134,9 +134,15 @@ def white_and_finish(img):  # img: PIL RGB of clip
         from protect import part_edge
         arr = np.asarray(img).copy(); keep = part_edge(np.asarray(img.convert("L")))
         m = np.zeros(arr.shape[:2], bool)
+        ky, kx = np.where(keep)
         for b in a.white.split(";"):
             x0, y0, x1, y1 = map(float, b.split(","))
-            m[max(0, int((y0-clip.y0)*S)):max(0, int((y1-clip.y0)*S)), max(0, int((x0-clip.x0)*S)):max(0, int((x1-clip.x0)*S))] = True
+            Y0, Y1 = max(0, int((y0-clip.y0)*S)), max(0, int((y1-clip.y0)*S)); X0, X1 = max(0, int((x0-clip.x0)*S)), max(0, int((x1-clip.x0)*S))
+            m[Y0:Y1, X0:X1] = True
+            # the "part" found is wholly inside this blank box: it is artwork drawn on a faint part
+            # (Holiday cube jar: a black turkey on a pale jar), not the part's outline - protect nothing
+            if len(kx) and kx.min() >= X0 and kx.max() < X1 and ky.min() >= Y0 and ky.max() < Y1:
+                keep = np.zeros_like(keep); report["white_box_artwork"] = True
         arr[m & ~keep] = 255                      # never white out the part's own outline
         img = Image.fromarray(arr)
     if a.clean and a.clean != "0":

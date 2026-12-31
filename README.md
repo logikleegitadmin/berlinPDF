@@ -470,3 +470,17 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   when the line pass found under 75% of it, unless it just fills the whole roi (a frame).
 - The outline plan can now give `blank` boxes (dimension/extension lines that would close a shape with the part,
   e.g. 15.8 / 15.4 beside the finish); they are passed to rasteroutline as `--blank`.
+
+### White spots on a shaded render (B2581F 500ml powder jar)
+- The review's erase boxes (radius callouts R35.0 / R60.0 / R4.1, embossed "500ml" artwork) were painted white,
+  which leaves holes on a grey 3D render. postfix now finds whitened spots whose surroundings are mostly shaded,
+  refills them from the part's own pixels (inpaint inside the part's silhouette; paper is not a source) and
+  redraws the part's edge where a box crossed it. Erases on white paper are unchanged.
+
+### Blank front view (Holiday cube jar, Thanksgiving)
+- The blank image came from a run this morning (11:40), before the cut-picture rule changed: the jar is one
+  picture reaching to the page's right edge (with the "Replaceable inserts" note), so the old rule removed it.
+  Today's code keeps it.
+- make2 blank boxes: the part-edge protection found the black turkey (the jar lines are pale), so the turkey's
+  contour survived the blank box. When the protected shape lies wholly inside a blank box it is artwork, not the
+  part: nothing in that box is protected (`white_box_artwork`).
