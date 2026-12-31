@@ -203,7 +203,7 @@ def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_RO
     # --- legal text at the bottom
     extra = [sentence_case(t.strip(), names) for t in legal_texts if t and t.strip()]   # ALL CAPS -> sentence case
     text = " ".join([BERLIN_NOTICE] + extra)            # supplier notices continue on the same line
-    fit_text(p, fitz.Rect(M, frame_bottom + 6, W - M, H - 10), text, "helv", 6, (0, 0, 0), min_size=3.5, lineheight=1.15)
+    fit_text(p, fitz.Rect(M, frame_bottom + 6, W - M, H - 10), text, "helv", 5, (0, 0, 0), min_size=3.5, lineheight=1.15)   # legal text 5 pt (user, 31 Dec)
 
     doc.set_metadata({"title": title, "creator": "front_view_pipeline"})
     doc.save(out_pdf, garbage=3, deflate=True)

@@ -577,3 +577,7 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   redaction deletes are drawn back when they join a chain running on outside the redaction (outlines stored as
   tiny bits: neck curves, finish corner arcs). Longer pieces (leaders ending on the wall) still go.
 - Regression: 21 test crops identical except two (8 and 7 px); postfix art on B2581F 4 px, holiday jar identical.
+
+### Legal text 5 pt
+- The legal text at the bottom of the spec sheet now starts at 5 pt Helvetica (was 6 pt). It still shrinks to fit
+  the band when the notices are long, down to 3.5 pt.
