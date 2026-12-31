@@ -112,6 +112,64 @@ def redraw(page, paths):
                   lineCap=1, lineJoin=1)
     sh.commit()
 
+def chained_part_pieces(page, zones, touched=False, exclude=()):
+    """Part-weight line pieces inside the redaction zones that belong to a chain of joined pieces running
+    on outside every zone: a part outline stored as tiny pieces (31005870: the neck curve in 2 pt bits
+    under the "2°" label), not letter strokes, which stay inside the word box."""
+    D = [d for d in page.get_drawings() if d.get("width") and d.get("items") and d.get("fill") is None]
+    pp = part_paths(page)
+    if not pp: return []
+    wmin = min(d["width"] for d in pp) - 0.01
+    H = [d for d in D if d["width"] >= wmin and all(it[0] in ("l", "c") for it in d["items"])]
+    near = [d for d in H if any(d["rect"].intersects(z + (-30, -30, 30, 30)) for z in zones)]
+    ends = lambda d: (d["items"][0][1], d["items"][-1][-1])
+    par = list(range(len(near)))
+    def f(i):
+        while par[i] != i: par[i] = par[par[i]]; i = par[i]
+        return i
+    pts = {}
+    for i, d in enumerate(near):
+        for q in ends(d):
+            k = (round(q.x * 2) / 2, round(q.y * 2) / 2)
+            for kk in [(k[0] + dx, k[1] + dy) for dx in (-0.5, 0, 0.5) for dy in (-0.5, 0, 0.5)]:
+                if kk in pts: par[f(i)] = f(pts[kk])
+            pts.setdefault(k, i)
+    # only SHORT pieces (<=10 pt) are restored: outlines stored as tiny bits; a leader or callout line that
+    # merely ends on the wall is longer and must still go
+    short = lambda d: max(d["rect"].width, d["rect"].height) <= 10 and _key(d) not in exclude
+    if touched:     # strip probes: pieces the probe touches, whose chain runs on beyond the probe
+        hit = lambda d: any((d["rect"] + (-0.5, -0.5, 0.5, 0.5)).intersects(z) for z in zones)
+        outside = {f(i) for i, d in enumerate(near) if not hit(d)}
+        return [d for i, d in enumerate(near) if hit(d) and short(d) and f(i) in outside]
+    outside = {f(i) for i, d in enumerate(near) if not any(z.contains(d["rect"]) for z in zones)}
+    return [d for i, d in enumerate(near) if any(z.contains(d["rect"]) for z in zones) and short(d) and f(i) in outside]
+
+def restore_gone(page, cand):
+    if not cand: return
+    now = {_key(d) for d in page.get_drawings() if d.get("width")}
+    gone = [d for d in cand if _key(d) not in now]
+    if gone: redraw(page, gone); report["part_restored"] = report.get("part_restored", 0) + len(gone)
+
+_HM = []
+def heavy_mask():
+    """Pixels of the part's lines at the sheet's heavy weight (minus removed rings / arrows), so blank
+    boxes and word paint-overs never cut them. Cached; empty when no heavy weight is known."""
+    if _HM: return _HM[0]
+    hd = fitz.open(); hq = hd.new_page(width=p.mediabox.width, height=p.mediabox.height); hs = hq.new_shape()
+    if HEAVY_W:
+        for d in p.get_drawings():
+            if d.get("fill") is not None or abs((d.get("width") or 0) - HEAVY_W) > 0.02 or not d["rect"].intersects(cl + (-2, -2, 2, 2)): continue
+            for it in d["items"]:
+                if it[0] == "l" and _hk(it[1], it[2]) in GONE: continue
+                if it[0] == "c" and _hk(it[1], it[4]) in GONE: continue
+                if it[0] == "l": hs.draw_line(it[1], it[2])
+                elif it[0] == "c": hs.draw_bezier(it[1], it[2], it[3], it[4])
+            hs.finish(width=HEAVY_W + 1.0, color=(0, 0, 0), closePath=False)
+    hs.commit(); hq.set_rotation(p.rotation)
+    hp = hq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
+    _HM.append(np.frombuffer(hp.samples, np.uint8).reshape(hp.height, hp.width) < 128)
+    return _HM[0]
+
 def touch_one_by_one(page, rects, text):
     """Apply REMOVE_IF_TOUCHED redactions ONE AT A TIME. Applied together, MuPDF removed shapes
     that none of the probes touched (8oz Boston Round: 3 probes beside the bottle deleted its
@@ -121,6 +179,8 @@ def touch_one_by_one(page, rects, text):
     and that disappeared are drawn back from their saved geometry."""
     for r in rects:
         before = [d for d in part_paths(page) if (d["rect"] + (-1, -1, 1, 1)).intersects(r)]
+        _bk = {_key(d) for d in before}
+        before += [d for d in chained_part_pieces(page, [r], touched=True) if _key(d) not in _bk]   # short corner arcs too
         page.add_redact_annot(r, fill=None)
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
                               text=fitz.PDF_REDACT_TEXT_REMOVE if text else fitz.PDF_REDACT_TEXT_NONE)
@@ -202,6 +262,12 @@ def white_and_finish(img):  # img: PIL RGB of clip
             # (Holiday cube jar: a black turkey on a pale jar), not the part's outline - protect nothing
             if len(kx) and kx.min() >= X0 and kx.max() < X1 and ky.min() >= Y0 and ky.max() < Y1:
                 keep = np.zeros_like(keep); report["white_box_artwork"] = True
+        # nor the part's own inner lines (threads, neck ring): lines at the sheet's heavy outline weight
+        # (6oz OCS cylinder: a box meant for the detail ring blanked the threads inside the silhouette)
+        if HEAVY_W:
+            hv = heavy_mask()
+            h_, w_ = min(hv.shape[0], keep.shape[0]), min(hv.shape[1], keep.shape[1])
+            keep = keep.copy(); keep[:h_, :w_] |= hv[:h_, :w_]
         arr[m & ~keep] = 255                      # never white out the part's own outline
         img = Image.fromarray(arr)
     if a.clean and a.clean != "0":
@@ -285,9 +351,10 @@ def white_and_finish(img):  # img: PIL RGB of clip
                 report["red_stamp_px"] = int(kill.sum())
     except Exception as e:
         report["red_stamp_error"] = str(e)
-    if a.clean:     # scans: a detail circle drawn round the neck (22oz sprayer 169-00-001-5)
+    if a.clean and a.clean != "0":     # scans: a detail circle drawn round the neck (22oz sprayer 169-00-001-5)
         try:
-            arr = np.asarray(img).copy(); k_, info_ = raster_detail_circle(cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY))
+            import cv2 as _cv
+            arr = np.asarray(img).copy(); k_, info_ = raster_detail_circle(_cv.cvtColor(arr, _cv.COLOR_RGB2GRAY))
             if k_ is not None:
                 arr[k_] = 255; img = Image.fromarray(arr); report["raster_detail_circle"] = {**info_, "px": int(k_.sum())}
         except Exception as e:
@@ -311,12 +378,30 @@ def white_and_finish(img):  # img: PIL RGB of clip
     return img
 
 # ---------- Front View ----------
-doc = fitz.open(a.pdf); p = doc[a.page - 1]; dm = p.derotation_matrix; cl = clip * dm
+doc = fitz.open(a.pdf); p = doc[a.page - 1]
+# a crop widened past the page edge (review "cut off" adds 25 pt a side): the render is clipped to the page,
+# so every other step must use the clipped box too, or erasing lands beside its target (8MR24410: x0 -10 pt
+# put the detail-ring erase 43 px to the side of the ring)
+if not p.rect.contains(clip):
+    report["crop_clamped_to_page"] = [round(v, 1) for v in clip]; clip = clip & p.rect
+dm = p.derotation_matrix; cl = clip * dm
 # red filled arrowheads in the crop: when a sheet draws its dimensions in red, --dropred would erase them all
 # (G2623 Pacho Supreme: every review said "no dimensions"); markers have at most a few arrows
 _red = lambda c: c is not None and len(c) == 3 and c[0] > 0.55 and c[0] - c[1] > 0.25 and c[0] - c[2] > 0.25
 RED_DIM_HEADS = sum(1 for d in p.get_drawings() if _red(d.get("fill")) and d["rect"].intersects(cl)
                     and d["rect"].width < 15 and d["rect"].height < 15 and len(d.get("items") or []) <= 4)
+# the part's heavy line weight: the widest stroke width carrying >=15% of the line pieces in the crop, when
+# the sheet uses more than one weight (one weight for everything means lines tell nothing)
+_wc = {}
+for _d in p.get_drawings():
+    if _d.get("width") and _d.get("fill") is None and _d["rect"].intersects(cl):
+        _wc[round(_d["width"], 2)] = _wc.get(round(_d["width"], 2), 0) + len(_d["items"])
+_tot = sum(_wc.values()) or 1
+_big = [w_ for w_, n_ in _wc.items() if n_ >= 0.15 * _tot]
+HEAVY_W = max(_big) if len(_big) >= 2 or (len(_big) == 1 and sum(n_ for w_, n_ in _wc.items() if w_ < max(_big)) >= 0.05 * _tot) else None
+report["heavy_width"] = HEAVY_W
+_hk = lambda p0, p1: (round(p0.x, 2), round(p0.y, 2), round(p1.x, 2), round(p1.y, 2))
+GONE = set()          # line pieces removed as detail rings / arrows / sheet lines (filled in later)
 # Acrobat "Add Watermark" text/logos are a form object tagged /PieceInfo .. /Private /Watermark (Dingxin
 # Glass sheets: big grey "DINGXIN GLASS" lettering across the bottle). Blank them in this working copy.
 for _x in p.get_xobjects():
@@ -366,6 +451,10 @@ ALLOW = {"PLACES","PLACE","OVERALL","PERIMETER","LABEL","PANEL","HEIGHT","WIDTH"
          "OAL","OAW","OAH","TRIM","LONG","WIDE","HIGH","DEEP","LG",
          "SCREENING","PACK"}   # 90 [3,543] SCREENING, 181,96 [7,164] O/A PACK (5096/24/F)   # 4" OAL, 3/4" TRIM (858 brush)
 MEAS = re.compile(r"^[\[\(\{\"']*[Øø⌀∅R]?\.?\d")
+# a detail / section callout label on its own line: never a dimension (8MR24410 "SEE DETAIL A")
+DETAIL_RE = re.compile(r"^((SEE\s+)?(DETAIL|DET\.|SECTION|SECT?\.)\s+[A-Z](\s*-\s*[A-Z])?"
+                       r"|(FRONT|SIDE|TOP|BOTTOM|REAR|BACK|END|SECTION(AL)?|ISOMETRIC|ISO)\s+VIEW(\s+[A-Z](\s*-\s*[A-Z])?)?"
+                       r"|(FRONT\s+|SIDE\s+)?ELEVATION)(\s*\(?\s*SCALE\b.*)?$", re.I)   # + view titles (322994 "FRONT VIEW")
 def info(ws):
     txt = " ".join(w[4] for w in ws)
     r = fitz.Rect(ws[0][:4]) * RM
@@ -382,7 +471,8 @@ numrects = [r for txt, r, num, note, pun, ws in L if num and not note and not BL
 rm, rmu, keep, report["removed_words"] = [], [], [], []
 for txt, r, num, note, pun, ws in L:
     allkeep = all(w[4].strip("\"'“”()[]{}:,;=").upper() in KEEP | UNITS for w in ws)
-    if a.keepall or pun or allkeep: good = True
+    if DETAIL_RE.match(txt.strip()): good = False                  # "SEE DETAIL A" even with --keepall
+    elif a.keepall or pun or allkeep: good = True
     elif BLACK.search(txt) or note: good = False
     elif num:   # numbers stay unless the line is a callout (has words that are not dimension words, e.g. "38MM DBJ REF. PORTOLA")
         good = callout_ok(ws)
@@ -401,6 +491,10 @@ if rm:
         r = d["rect"]
         if d["type"] != "s" or not (r + (-1,-1,1,1)).intersects(cl) or len(d["items"]) > 3: continue
         if any(it[0] != "l" for it in d["items"]): continue
+        # leaders are solid and short: a dashed background grid line or a line running most of the crop
+        # that merely starts beside removed text is not one (322994: the probe on a grid line beside
+        # "FRONT VIEW" also took the grey B dimension line lying on it)
+        if (d.get("dashes") or "[] 0").replace(" ", "")[:2] != "[]" or max(r.width, r.height) > 0.7 * max(cl.width, cl.height): continue
         pts = [it[1] for it in d["items"]] + [it[2] for it in d["items"]]
         pts_disp = [pt * p.rotation_matrix for pt in pts]
         near_rm = any(any((x + (-4,-4,4,4)).contains(pt) for x in rm) for pt in pts_disp)
@@ -424,7 +518,11 @@ if rm:
     # 2) line art fully inside small word boxes (stroked fonts), leaders and bubbles
     for r in rmu: p.add_redact_annot(r, fill=None)
     for r in leaders: p.add_redact_annot(r + (-0.5,-0.5,0.5,0.5), fill=None)
+    _zones = list(rmu) + [r + (-0.5, -0.5, 0.5, 0.5) for r in leaders]
+    _lk = {(round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)) for r in leaders}
+    _cand = [d for d in chained_part_pieces(p, _zones) if (round(d["rect"].x0, 2), round(d["rect"].y0, 2), round(d["rect"].x1, 2), round(d["rect"].y1, 2)) not in _lk]
     p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED, text=fitz.PDF_REDACT_TEXT_REMOVE)
+    restore_gone(p, _cand)
     for d in p.get_drawings():   # arrowheads at the far end of removed leaders
         if d["type"] in ("f", "fs") and d["rect"].width < 10 and d["rect"].height < 10 and any((d["rect"] + (-1.5,-1.5,1.5,1.5)).contains(t) for t in tips):
             leaders.append(d["rect"])
@@ -515,6 +613,22 @@ def orphan_arrows(page, cl, blanks, extra=()):
         if into_blank or not cl.contains(end) or hit_ring:
             cx = sum(v.x for v in vs) / len(vs); cy = sum(v.y for v in vs) / len(vs)
             segs += [(vs[i], vs[i + 1]) for i in range(len(vs) - 1)] + [(v, fitz.Point(cx, cy)) for v in vs] + chain
+    return segs
+
+def sheet_lines(page, cl):
+    """Straight solid lines that run right through the crop from edge to edge (both ends beyond it on
+    the long axis): the drawing sheet's border or zone lines (8MR24410: x=18 from y 27 to 774). The part's
+    own walls end inside the crop, dimension / extension lines stop at the part, centre lines are dashed."""
+    segs = []
+    for d in page.get_drawings():
+        if d.get("fill") is not None or (d.get("dashes") or "[] 0").replace(" ", "")[:2] != "[]": continue
+        for it in d["items"]:
+            if it[0] != "l": continue
+            p0, p1 = it[1], it[2]
+            if abs(p0.x - p1.x) < 0.3 and cl.x0 < p0.x < cl.x1 and min(p0.y, p1.y) < cl.y0 - 1 and max(p0.y, p1.y) > cl.y1 + 1:
+                segs.append((p0, p1))
+            elif abs(p0.y - p1.y) < 0.3 and cl.y0 < p0.y < cl.y1 and min(p0.x, p1.x) < cl.x0 - 1 and max(p0.x, p1.x) > cl.x1 + 1:
+                segs.append((p0, p1))
     return segs
 
 def detail_callouts(page, cl, strict_letter=False):
@@ -899,6 +1013,8 @@ report["detail_circles"] = len(cletters) - len(bletters)
 _bl = [fitz.Rect(*map(float, b_.split(","))) * dm for b_ in a.white.split(";")] if a.white else []
 osegs = orphan_arrows(p, cl, _bl, extra=esegs + [s_ for s_ in csegs if len(s_) == 2])
 report["orphan_arrows"] = len(osegs); csegs = csegs + osegs
+_sl = sheet_lines(p, cl); report["sheet_lines"] = len(_sl); csegs = csegs + _sl
+GONE |= {_hk(s_[0], s_[1]) for s_ in csegs + esegs}
 
 if a.strip:
     touch_one_by_one(p, safe_probes(p, [fitz.Rect(*map(float, b.split(","))) * dm for b in a.strip.split(";")]), text=True)
@@ -981,7 +1097,14 @@ if rm:
         x0, y0 = max(0, x0), max(0, y0); x1, y1 = min(arr.shape[1], x1), min(arr.shape[0], y1)
         if x1 > x0 and y1 > y0 and (arr[y0:y1, x0:x1] < 128).mean() > 0.03:
             e = int((y1 - y0) * 0.3)
-            d0.rectangle([x0-e, y0-e, x1+e, y1+e], fill="white"); painted += 1
+            # white box over the word, but the part's heavy lines through it stay (31005870: the
+            # "2°" label sat on the neck curve, which the paint-over erased)
+            hv = heavy_mask(); Y0_, Y1_, X0_, X1_ = max(0, y0-e), y1+e, max(0, x0-e), x1+e
+            ia = np.asarray(img).copy(); sub = ia[Y0_:Y1_, X0_:X1_]
+            hsub = hv[Y0_:Y1_, X0_:X1_] if hv.size else np.zeros(sub.shape[:2], bool)
+            hh, ww = min(sub.shape[0], hsub.shape[0]), min(sub.shape[1], hsub.shape[1])
+            prot = np.zeros(sub.shape[:2], bool); prot[:hh, :ww] = hsub[:hh, :ww]
+            sub[~prot] = 255; img = Image.fromarray(ia); d0 = ImageDraw.Draw(img); painted += 1
     report["painted"] = painted
 KEEPPIX[:] = [((r.x0-clip.x0)*S, (r.y0-clip.y0)*S, (r.x1-clip.x0)*S, (r.y1-clip.y0)*S) for r in keep if r.intersects(clip)]
 img = white_and_finish(img)

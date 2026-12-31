@@ -535,3 +535,45 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   over >1.5% of the image (rings, centre lines and stamp lettering do not). Checked: four earlier images with
   coloured marks decolour exactly as before.
 - make2: "SCREENING" and "PACK" are dimension words (90 [3,543] SCREENING, 181,96 [7,164] O/A PACK were removed).
+
+### Crop widened past the page edge (8MR24410PET, latest run)
+- After "cut off" reviews the pipeline widens the box by 25 pt a side; here x0 became -10 pt. The page render
+  is clipped to the page, but erasing still used the unclipped box, so the detail-ring erase landed 43 px
+  beside the ring. make2 now clamps the box to the page first (`crop_clamped_to_page`).
+- The scan detail-circle step ran on every crop ("--clean" defaults to "0", which is truthy) and failed on a
+  local `cv2` name; it now runs only on scans and works. Note: the report's `crop.box` is the box before
+  any widening.
+- Regression: 12 earlier test crops pixel-identical; sprayer scan circle still removed.
+
+### Sheet border line and "SEE DETAIL A" (8MR24410PET)
+- `sheet_lines`: solid straight lines running right through the crop, with both ends beyond it on the long
+  axis, are the sheet border / zone lines and are erased (8MR24410: x=18 from y 27 to 774, inside the crop
+  once it was widened). Part walls end inside the crop, dimension lines stop at the part, centre lines are dashed.
+- `DETAIL_RE`: a text line that is only a detail / section label ("SEE DETAIL A", "DETAIL B", "SECTION A-A",
+  optional scale) is removed even with --keepall.
+- Regression: 21 earlier test crops pixel-identical.
+
+### Grid left behind, view title, leader probe on grid lines (322994)
+- The grid stayed in this morning's run (09:11) because the reviews widened the crop 75 pt above the page:
+  the same page-edge bug as 8MR24410, fixed at ~09:20 (`crop_clamped_to_page`). Grid is now removed.
+- `DETAIL_RE` also removes view titles on their own line ("FRONT VIEW", "SIDE VIEW", "SECTION VIEW",
+  "ELEVATION", optional scale).
+- Leader removal no longer takes dashed lines or lines running most of the crop as leaders: two dashed grid
+  lines starting beside "FRONT VIEW" were, and the probe on one also removed the grey B dimension line lying
+  on it.
+- Regression: 21 test crops identical except 16oz IR (two tiny specks gone).
+
+### Broken part edges (BOT1032 32oz, 6oz OCS CYL, 31005870, 296893)
+- All four ran 09:11-09:15, before the page-edge, sheet-line and leader fixes.
+- postfix `--art` (BOT1032): embossed graduation numbers touching the left wall made the wall "solid", so it was
+  cleared with them. Lines running >=60% of the art box are now kept as the wall; where marks merge with the
+  wall into a wide band, a 3 px line through the band's middle is kept. The shaded-refill (B2581F) now needs
+  mid-grey surroundings, not black ink.
+- make2 `HEAVY_W` / `heavy_mask()`: the widest stroke width with >=15% of the line pieces (when the sheet uses more
+  than one weight) is the part's weight. Blank boxes and the paint-over of removed words no longer erase lines
+  at that weight (6oz OCS: a box for the detail ring wiped the threads; 31005870: the "2°" paint-over erased the
+  neck curve).
+- `chained_part_pieces` / `restore_gone`: part-weight pieces up to 10 pt long that a word / leader / strip-probe
+  redaction deletes are drawn back when they join a chain running on outside the redaction (outlines stored as
+  tiny bits: neck curves, finish corner arcs). Longer pieces (leaders ending on the wall) still go.
+- Regression: 21 test crops identical except two (8 and 7 px); postfix art on B2581F 4 px, holiday jar identical.

@@ -56,6 +56,27 @@ if a.art:
                cv2.morphologyEx(sub, cv2.MORPH_OPEN, np.ones((lv, 1), np.uint8))
         solid = cv2.dilate(cv2.erode(sub, np.ones((7, 7), np.uint8)), np.ones((11, 11), np.uint8))
         keep = (cv2.dilate(keep & (1 - solid), np.ones((3, 3), np.uint8)) > 0)   # thin lines only, not filled shapes
+        # ...but a very long thin line is the part's wall even where solid marks touch it (BOT1032: embossed
+        # graduation numbers along the left wall took the wall with them). Thin = not wider than 9 px.
+        # Where the marks merge with the wall into a wide band, keep a 3 px line through the band's middle.
+        def _centre(m, axis):
+            out = np.zeros_like(m)
+            if axis == 0:                       # vertical runs: per row, the middle of each run
+                for y in range(m.shape[0]):
+                    xs = np.flatnonzero(m[y])
+                    if xs.size:
+                        for run in np.split(xs, np.flatnonzero(np.diff(xs) > 1) + 1):
+                            c = int(run.mean()); out[y, max(0, c - 1):c + 2] = 1
+            else:
+                out = _centre(m.T, 0).T
+            return out
+        vl = cv2.morphologyEx(sub, cv2.MORPH_OPEN, np.ones((max(40, int(0.6 * (Y1 - Y0))), 1), np.uint8))
+        hl = cv2.morphologyEx(sub, cv2.MORPH_OPEN, np.ones((1, max(40, int(0.6 * (X1 - X0)))), np.uint8))
+        wide_v = cv2.morphologyEx(vl, cv2.MORPH_OPEN, np.ones((1, 11), np.uint8))
+        wide_h = cv2.morphologyEx(hl, cv2.MORPH_OPEN, np.ones((11, 1), np.uint8))
+        keep |= cv2.dilate((vl & (1 - wide_v)) | (hl & (1 - wide_h)), np.ones((3, 3), np.uint8)) > 0
+        if wide_v.any(): keep |= _centre(cv2.dilate(wide_v, np.ones((1, 11), np.uint8)) & vl, 0) > 0
+        if wide_h.any(): keep |= _centre(cv2.dilate(wide_h, np.ones((11, 1), np.uint8)) & hl, 1) > 0
         region = im[Y0:Y1, X0:X1]; region[~keep] = 255
 
 # an erase on a shaded render (B2581F: grey glass jar) left white holes: where the area around a
@@ -70,7 +91,7 @@ if _er.any():
         sl = (slice(max(0, y_ - m_), y_ + h_ + m_), slice(max(0, x_ - m_), x_ + w_ + m_))
         comp = (_lab[sl] == _k).astype(np.uint8)
         ring = (cv2.dilate(comp, np.ones((15, 15), np.uint8)) > 0) & (_er[sl] == 0)
-        if ring.sum() and (_g[sl][ring] < 235).mean() > 0.5:       # shaded surroundings
+        if ring.sum() and ((_g[sl][ring] < 235) & (_g[sl][ring] > 60)).mean() > 0.5:   # shaded (mid-grey) surroundings, not black ink
             _fill[sl][comp > 0] = 1
     if _fill.any():
         # the shaded part's silhouette (before erasing): refill only inside it, from its own pixels, so
