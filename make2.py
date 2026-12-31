@@ -292,7 +292,9 @@ def white_and_finish(img):  # img: PIL RGB of clip
                 arr[k_] = 255; img = Image.fromarray(arr); report["raster_detail_circle"] = {**info_, "px": int(k_.sum())}
         except Exception as e:
             report["raster_detail_circle_error"] = str(e)
-    if a.dropred:   # red centre/section lines and markers (VPET sheets)
+    if a.dropred and RED_DIM_HEADS >= 6:   # red here is the dimensions (Dingxin sheets): keep them
+        report["dropred_skipped_red_dimensions"] = RED_DIM_HEADS
+    elif a.dropred:   # red centre/section lines and markers (VPET sheets)
         arr = np.asarray(img).astype(int); r_, g_, b_ = arr[..., 0], arr[..., 1], arr[..., 2]
         arr[((r_ > 140) & (r_ - g_ > 60) & (r_ - b_ > 60)) | ((r_ > 180) & (r_ - g_ > 18) & (r_ - b_ > 18))] = 255
         img = Image.fromarray(arr.astype("uint8"))
@@ -310,6 +312,19 @@ def white_and_finish(img):  # img: PIL RGB of clip
 
 # ---------- Front View ----------
 doc = fitz.open(a.pdf); p = doc[a.page - 1]; dm = p.derotation_matrix; cl = clip * dm
+# red filled arrowheads in the crop: when a sheet draws its dimensions in red, --dropred would erase them all
+# (G2623 Pacho Supreme: every review said "no dimensions"); markers have at most a few arrows
+_red = lambda c: c is not None and len(c) == 3 and c[0] > 0.55 and c[0] - c[1] > 0.25 and c[0] - c[2] > 0.25
+RED_DIM_HEADS = sum(1 for d in p.get_drawings() if _red(d.get("fill")) and d["rect"].intersects(cl)
+                    and d["rect"].width < 15 and d["rect"].height < 15 and len(d.get("items") or []) <= 4)
+# Acrobat "Add Watermark" text/logos are a form object tagged /PieceInfo .. /Private /Watermark (Dingxin
+# Glass sheets: big grey "DINGXIN GLASS" lettering across the bottle). Blank them in this working copy.
+for _x in p.get_xobjects():
+    try:
+        if "/Private/Watermark" in doc.xref_object(_x[0], compressed=True).replace(" ", ""):
+            doc.update_stream(_x[0], b" "); report["acrobat_watermark"] = report.get("acrobat_watermark", 0) + 1
+    except Exception as e:
+        report["acrobat_watermark_error"] = str(e)
 # single capital letters as on the original page: a detail letter cut by the crop edge is removed by the
 # cut-text step before the detail-circle step looks for it (16oz Additive Oblong: "A" 2.6 pt above the crop)
 LETTERS0 = [fitz.Rect(w[:4]) for w in p.get_text("words") if re.fullmatch(r"[A-Z]", w[4])]
@@ -348,7 +363,8 @@ lines = collections.defaultdict(list)
 for w in words: lines[(w[5], w[6])].append(w)
 BLACK = re.compile(r"\b(VIEW|VIEWS|SECTION|COUPE|SCALE|ECHELLE|DETAIL|DETALLE|SEE|VOIR|NOTE|NOTES|UNCONTROLLED|COPY|FINISH|FINISHES|CAVITY|CHAINSTIPPLE|STIPPLE|PUNTMARK|LOGO|GATE|TITLE|DRAWN|APPROVED|MATERIAL|REV\.?|SHEET|DWG|PROPRIETARY|CONFIDENTIAL|TOLERANCE[S]?|UNLESS|PRODUCTION|YEAR|PARTING|ORIENTATION)\b", re.I)
 ALLOW = {"PLACES","PLACE","OVERALL","PERIMETER","LABEL","PANEL","HEIGHT","WIDTH","LENGTH","DEPTH","FILL","POINT","PUSH","CIRCUMFERENCE","DECO","AREA","APPROX","CAPACITY","SERRATION","SPOUT","BOTTOM","FLAT","CAP","FROM","TOP","MINIMUM","MAXIMUM","INSPECTION","BODY","AT","THREAD","CURL","PANEL","FEATURE","CLOSED","MAX","MIN","REF","TYP","DIA","THRU","LEVEL","INSIDE","OUTSIDE","WALL","TIP","SEAL","ORIFICE","NOMINAL","SQ","HT","ML","CC","OZ","GMS","GRAMS","TO","OF","AND","THE","WITH","PITCH","PL","LITER","LITRE","OAH","SEATED","INNER","OUTER","HSEATED","HINNER","DÉCENTRAGE","DECENTRAGE","DCENTRAGE","INTRIEUR","LVRE","MESURE","INTÉRIEUR","INTERIEUR","LÈVRE","LEVRE",
-         "OAL","OAW","OAH","TRIM","LONG","WIDE","HIGH","DEEP","LG"}   # 4" OAL, 3/4" TRIM (858 brush)
+         "OAL","OAW","OAH","TRIM","LONG","WIDE","HIGH","DEEP","LG",
+         "SCREENING","PACK"}   # 90 [3,543] SCREENING, 181,96 [7,164] O/A PACK (5096/24/F)   # 4" OAL, 3/4" TRIM (858 brush)
 MEAS = re.compile(r"^[\[\(\{\"']*[Øø⌀∅R]?\.?\d")
 def info(ws):
     txt = " ".join(w[4] for w in ws)

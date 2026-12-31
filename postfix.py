@@ -99,6 +99,14 @@ if a.autodecolor and not a.decolor:
     col = sat > 40
     g2 = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY); g2[col] = 255
     a.decolor = col.mean() > 0.0005 and part_edge(g2).sum() > 0.002 * H * W   # part still there without colour
+    if a.decolor:
+        # a coloured 3D render of the part (5096/24/F: green glass with a grey label band, so the band and
+        # cap still look like a grey part): a big SOLID coloured area, unlike rings, centre lines and stamps
+        # thick colour survives an erosion; rings, centre lines and stamp lettering do not
+        k_ = max(15, int(min(H, W) * 0.012)) | 1
+        solid_ = cv2.erode(col.astype(np.uint8), np.ones((k_, k_), np.uint8)).mean()
+        if solid_ > 0.015:
+            a.decolor = False; print(f"coloured render ({solid_:.1%} solid colour): colour kept")
 
 def dimension_colour_mask(img):
     """Coloured ink that is the sheet's DIMENSION colour (e.g. blue dims on VPET scans): a hue whose

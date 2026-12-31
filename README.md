@@ -520,3 +520,18 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   the outline input now does too (`part_edge` on the outline render).
 - The outline input also leaves out detail rings / arrows removed above.
 - Outline regression on earlier test crops: identical except one (89 px, a smoother shoulder).
+
+### Acrobat watermark and red dimensions (Dingxin Glass: G2154-1 Nocturne 375, G2623 Pacho Supreme 750)
+- The grey "DINGXIN GLASS" lettering is an Acrobat "Add Watermark" form object (tagged /PieceInfo ..
+  /Private /Watermark). make2 blanks such forms in its working copy (`acrobat_watermark`).
+- These sheets draw all dimensions in red (stroked text + red filled arrowheads). With `red_markers` set,
+  `--dropred` erased every dimension (G2623: each review said "no dimensions"). When the crop holds ≥6 small
+  red filled arrowheads, `--dropred` is skipped (`dropred_skipped_red_dimensions`).
+- Regression: 12 earlier test crops pixel-identical.
+
+### Coloured 3D render kept (5096/24/F, M&H tall round 400ml)
+- postfix `--autodecolor` erased the green glass of a coloured render: the grey label band and cap passed the
+  "part is still there without colour" test. Colour is now kept when it is SOLID: it survives a 15 px erosion
+  over >1.5% of the image (rings, centre lines and stamp lettering do not). Checked: four earlier images with
+  coloured marks decolour exactly as before.
+- make2: "SCREENING" and "PACK" are dimension words (90 [3,543] SCREENING, 181,96 [7,164] O/A PACK were removed).
