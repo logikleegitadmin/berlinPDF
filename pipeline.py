@@ -547,6 +547,22 @@ def process(pdf, out, reuse_dirs):
         if fixes["darken"]: pf += ["--darken", fixes["darken"]]
         run(HERE / "postfix.py", front, *pf)
 
+    def stale_boxes():
+        # the crop changed: boxes given as % of the old image would land elsewhere (Holiday cube jar:
+        # a round-2 artwork box, applied after round 3 widened the crop, missed the tree)
+        fixes["rects"] = []; fixes["lines"] = []; fixes["art"] = []
+
+    def take_fixes(v):
+        """Apply one review's erase / artwork / colour / darkness answers. False if nothing to apply."""
+        if strokes and (v.get("erase_rects") or v.get("erase_lines")):   # remove from the PDF instead
+            add_strip(plan_strip(pdf, c, opts, v.get("problems", ""))); return True
+        got = bool(v.get("erase_rects") or v.get("erase_lines") or v.get("artwork_boxes") or v.get("colored_marks") or v.get("too_faint"))
+        fixes["rects"] += v.get("erase_rects", []); fixes["lines"] += v.get("erase_lines", [])
+        fixes["decolor"] |= bool(v.get("colored_marks"))
+        fixes.setdefault("art", []).extend(v.get("artwork_boxes", []))
+        if v.get("too_faint"): fixes["darken"] = 3 if c["is_scan"] else 2.5
+        return got
+
     # 2. front view: build, review, apply fixes; up to 4 rounds
     try:
         for attempt in range(4):
@@ -561,7 +577,7 @@ def process(pdf, out, reuse_dirs):
                 rep["recropped_from_page"] = True
                 nc = pick_crop(pdf, v.get("problems", ""))
                 if nc:
-                    c.update(nc); opts.update(box=list(c["box"]), rot=c["rotate"]); strip.update(probes=[], white=[])
+                    c.update(nc); opts.update(box=list(c["box"]), rot=c["rotate"]); strip.update(probes=[], white=[]); stale_boxes()
                     bv = check_box(pdf, c); rep.setdefault("recrop", []).append(bv); opts["box"] = list(c["box"])
                     if strokes: add_strip(plan_strip(pdf, c, opts))
                     continue
@@ -571,7 +587,7 @@ def process(pdf, out, reuse_dirs):
                     bv = check_box(pdf, c, "the finished image contains more than one view: " + v.get("problems", ""))
                     rep.setdefault("recrop", []).append(bv)
                     if bv.get("box"): break
-                opts["box"] = list(c["box"]); strip.update(probes=[], white=[])
+                opts["box"] = list(c["box"]); strip.update(probes=[], white=[]); stale_boxes()
                 if strokes: add_strip(plan_strip(pdf, c, opts))
                 continue
             if v.get("cut_off"):                                 # widen the box instead of blanking
@@ -585,15 +601,18 @@ def process(pdf, out, reuse_dirs):
                 c["white"] = []                                  # ...or hidden under a blanking box
             if v.get("wrong_orientation"):
                 opts["rot"] = (opts["rot"] + v["wrong_orientation"]) % 360; rebuild = True
-            if rebuild: continue                                 # geometry changed: old % boxes are stale
-            if strokes and (v.get("erase_rects") or v.get("erase_lines")):   # remove from the PDF instead
-                add_strip(plan_strip(pdf, c, opts, v.get("problems", ""))); continue
-            fixes["rects"] += v.get("erase_rects", []); fixes["lines"] += v.get("erase_lines", [])
-            fixes["decolor"] |= bool(v.get("colored_marks"))
-            fixes.setdefault("art", []).extend(v.get("artwork_boxes", []))
-            if v.get("too_faint"): fixes["darken"] = 3 if c["is_scan"] else 2.5
+            if rebuild:                                          # geometry changed: old % boxes are stale
+                if v.get("cut_off") or v.get("wrong_orientation"): stale_boxes()
+                continue
+            take_fixes(v)
         else:
             rep["needs_human"] = "front view"; step("front view: still not clean after 4 rounds -> marked NEEDS REVIEW")
+            # the 4th review's answers were never used: apply them in one last build (not reviewed again).
+            # Only when that review did not ask for a new crop, a wider box or another orientation.
+            geo = v.get("wrong_crop") or v.get("extra_views") or v.get("cut_off") or v.get("wrong_orientation")
+            if not geo and take_fixes(v):
+                step("front view: applying the last review's fixes in a final build"); build()
+                rep["final_fixes_applied"] = True
     except RuntimeError as e:
         rep["error"] = str(e); return rep
 

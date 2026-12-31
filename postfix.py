@@ -77,6 +77,13 @@ if a.art:
         keep |= cv2.dilate((vl & (1 - wide_v)) | (hl & (1 - wide_h)), np.ones((3, 3), np.uint8)) > 0
         if wide_v.any(): keep |= _centre(cv2.dilate(wide_v, np.ones((1, 11), np.uint8)) & vl, 0) > 0
         if wide_h.any(): keep |= _centre(cv2.dilate(wide_h, np.ones((11, 1), np.uint8)) & hl, 1) > 0
+        # a kept line must run on to the box edge: the part's wall / panel line passes through the box,
+        # the artwork's own straight lines (the tree's trunk and centre line) end inside it
+        n_k, lab_k, st_k, _ = cv2.connectedComponentsWithStats(keep.astype(np.uint8), connectivity=8)
+        bh, bw = keep.shape; m_ = 4
+        for j in range(1, n_k):
+            x_, y_, w_, h_, _ = st_k[j]
+            if not (x_ <= m_ or y_ <= m_ or x_ + w_ >= bw - m_ or y_ + h_ >= bh - m_): keep[lab_k == j] = False
         region = im[Y0:Y1, X0:X1]; region[~keep] = 255
 
 # an erase on a shaded render (B2581F: grey glass jar) left white holes: where the area around a
@@ -109,6 +116,14 @@ if _er.any():
         edge = (part - cv2.erode(part, np.ones((5, 5), np.uint8))) & cv2.dilate(_fill, np.ones((9, 9), np.uint8))
         im[edge > 0] = 40
         print(f"refilled {int(hole.sum())} px on a shaded part")
+# the "part" found lies wholly inside an artwork box: it is the artwork (a bold black tree on a pale jar,
+# Holiday cube jar), not the part's outline - do not restore it
+if a.art and KEEP.any():
+    ky_, kx_ = np.nonzero(KEEP)
+    for x0, y0, x1, y1 in boxes(a.art):
+        x0, y0, x1, y1 = max(0, x0 - 0.02), max(0, y0 - 0.02), min(1, x1 + 0.02), min(1, y1 + 0.02)
+        if kx_.min() >= x0 * W and kx_.max() <= x1 * W and ky_.min() >= y0 * H and ky_.max() <= y1 * H:
+            KEEP = np.zeros_like(KEEP); print("part edge found was the artwork: not restored"); break
 im[KEEP] = before[KEEP]                              # undo any erase on the part outline
 
 if a.autodecolor and not a.decolor:

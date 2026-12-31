@@ -581,3 +581,13 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
 ### Legal text 5 pt
 - The legal text at the bottom of the spec sheet now starts at 5 pt Helvetica (was 6 pt). It still shrinks to fit
   the band when the notices are long, down to 3.5 pt.
+
+### Artwork kept after the review rounds (Holiday cube jar, Christmas tree)
+- pipeline: when a round changes the crop (re-crop, wider box, rotation) the earlier erase / artwork boxes
+  are cleared - they are % of the old image (a round-2 box applied after round 3 widened the crop missed the
+  tree). After the 4th review, if it asked only for fixes (no new crop), they are applied in one final build
+  (not reviewed again; the file stays NEEDS REVIEW) - before, the last review's answers were never used.
+- postfix `--art`: the "part edge" restored at the end is not restored when it lies wholly inside an artwork box
+  (a bold black tree on a pale jar was taken for the part). Straight lines kept inside an artwork box must reach
+  the box edge (the part's walls pass through; the artwork's own trunk / centre lines end inside).
+- Checks: BOT1032 wall and taper intact (graduation ticks fewer); B2581F and Thanksgiving jar identical.
