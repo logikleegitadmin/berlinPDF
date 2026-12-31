@@ -998,32 +998,45 @@ if not a.nooutline:
                 if it[0] != "l": return False
                 if any(h.contains(it[1]) or h.contains(it[2]) for h in heads): return True
             return False
-        sel = [d for d in paths if round(d["width"], 2) >= minw - 0.01 and not (arrow and th(d))]
-        nd = fitz.open(); q = nd.new_page(width=p.mediabox.width, height=p.mediabox.height); sh = q.new_shape()
-        for d in sel:
-            for it in d["items"]:
-                if it[0] == "l": sh.draw_line(it[1], it[2])
-                elif it[0] == "c": sh.draw_bezier(it[1], it[2], it[3], it[4])
-                elif it[0] == "re": sh.draw_rect(it[1])
-                elif it[0] == "qu": sh.draw_quad(it[1])
-            sh.finish(width=d["width"], color=(0,0,0), closePath=d.get("closePath", False))
-        sh.commit(); q.set_rotation(p.rotation)
-        pix = q.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY, annots=False)
-        g = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
-        if a.white:   # same white boxes apply to outline input
-            for b in a.white.split(";"):
-                x0, y0, x1, y1 = map(float, b.split(","))
-                g[max(0,int((y0-clip.y0)*S)):max(0,int((y1-clip.y0)*S)), max(0,int((x0-clip.x0)*S)):max(0,int((x1-clip.x0)*S))] = 255
-        ink0 = (g < 128).astype(np.uint8) * 255
-        ok = False
-        for kc in (5, 11, 21, 31):
-            ink = cv2.morphologyEx(ink0, cv2.MORPH_CLOSE, np.ones((kc, kc), np.uint8))
-            pad = cv2.copyMakeBorder(ink, 2,2,2,2, cv2.BORDER_CONSTANT, 0); ff = pad.copy()
-            cv2.floodFill(ff, np.zeros((pad.shape[0]+2, pad.shape[1]+2), np.uint8), (0, 0), 255)
-            body = cv2.bitwise_not(ff)[2:-2, 2:-2] | ink
-            body = cv2.morphologyEx(body, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
-            cnts, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-            if cnts and max(cv2.contourArea(c) for c in cnts) > 0.05 * ink.size: ok = True; break
+        def shapes_for(wmin):
+          sel = [d for d in paths if round(d["width"], 2) >= wmin - 0.01 and not (arrow and th(d))]
+          nd = fitz.open(); q = nd.new_page(width=p.mediabox.width, height=p.mediabox.height); sh = q.new_shape()
+          _k = lambda p0, p1: (round(p0.x, 2), round(p0.y, 2), round(p1.x, 2), round(p1.y, 2))
+          gone_ = {_k(s_[0], s_[1]) for s_ in csegs}           # detail rings / arrows removed above
+          for d in sel:
+              for it in d["items"]:
+                  if it[0] == "l" and _k(it[1], it[2]) in gone_: continue
+                  if it[0] == "c" and _k(it[1], it[4]) in gone_: continue
+                  if it[0] == "l": sh.draw_line(it[1], it[2])
+                  elif it[0] == "c": sh.draw_bezier(it[1], it[2], it[3], it[4])
+                  elif it[0] == "re": sh.draw_rect(it[1])
+                  elif it[0] == "qu": sh.draw_quad(it[1])
+              sh.finish(width=d["width"], color=(0,0,0), closePath=d.get("closePath", False))
+          sh.commit(); q.set_rotation(p.rotation)
+          pix = q.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY, annots=False)
+          g = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
+          if a.white:   # same white boxes apply to outline input - but, as for the front view, never
+              # on the part's own edge (6oz OCS cylinder: narrow boxes over the detail-ring arcs also
+              # covered the sloped sides of the shoulder flare, so the finish came out cut off the body)
+              from protect import part_edge
+              keep_ = part_edge(g); wm_ = np.zeros(g.shape, bool)
+              for b in a.white.split(";"):
+                  x0, y0, x1, y1 = map(float, b.split(","))
+                  wm_[max(0,int((y0-clip.y0)*S)):max(0,int((y1-clip.y0)*S)), max(0,int((x0-clip.x0)*S)):max(0,int((x1-clip.x0)*S))] = True
+              g[wm_ & ~keep_] = 255
+          ink0 = (g < 128).astype(np.uint8) * 255
+          ok = False
+          for kc in (5, 11, 21, 31):
+              ink = cv2.morphologyEx(ink0, cv2.MORPH_CLOSE, np.ones((kc, kc), np.uint8))
+              pad = cv2.copyMakeBorder(ink, 2,2,2,2, cv2.BORDER_CONSTANT, 0); ff = pad.copy()
+              cv2.floodFill(ff, np.zeros((pad.shape[0]+2, pad.shape[1]+2), np.uint8), (0, 0), 255)
+              body = cv2.bitwise_not(ff)[2:-2, 2:-2] | ink
+              body = cv2.morphologyEx(body, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+              cnts, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+              if cnts and max(cv2.contourArea(c) for c in cnts) > 0.05 * ink.size: ok = True; break
+          return ok, cnts if ok else [], g, kc, (ink.size if ok else 1)
+        ok, cnts, g, kc, isz = shapes_for(minw)
+        ink = np.zeros((1, max(1, isz)), np.uint8)
         if not ok:
             report["outline"] = "FAIL: no closed shape"
         else:

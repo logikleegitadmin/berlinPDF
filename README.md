@@ -511,3 +511,12 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   beside it and crossed by ≥2 lines, erases it (also its grey edge) except where a line crosses it (ink on
   both sides along the radius), and removes small separate marks touching it from outside (its arrow).
 - Regression: 12 earlier test crops pixel-identical; scan detector fired on none of 4 scan crops.
+
+### Outline: blank boxes no longer cut the part (6oz OCS cylinder 5906-6oz)
+- The bad result came from a run last night (before today's detail-circle changes): the ring was only partly
+  removed and the finish looked erased. Today's code removes the ring and keeps the finish.
+- The outline still floated the finish above the body: narrow blank boxes placed over the ring's arcs also
+  covered the sloped sides of the shoulder flare. The front view protects the part's edge from blank boxes;
+  the outline input now does too (`part_edge` on the outline render).
+- The outline input also leaves out detail rings / arrows removed above.
+- Outline regression on earlier test crops: identical except one (89 px, a smoother shoulder).
