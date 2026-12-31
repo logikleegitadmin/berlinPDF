@@ -129,6 +129,65 @@ def touch_one_by_one(page, rects, text):
             gone = [d for d in before if _key(d) not in now]
             if gone: redraw(page, gone); report.setdefault("part_restored", 0); report["part_restored"] += len(gone)
 
+def raster_detail_circle(gray, debug=None):
+    """A detail circle on a scan: a thin ring drawn (almost) all the way round, with empty paper just
+    inside and outside it. Returns (mask of ring pixels to whiten, info) or (None, None)."""
+    H, W = gray.shape; m = min(H, W)
+    ink = gray < 170
+    blur = cv2.GaussianBlur(gray, (5, 5), 1.5)
+    cs = cv2.HoughCircles(blur, cv2.HOUGH_GRADIENT, dp=1.5, minDist=m * 0.05, param1=120, param2=40,
+                          minRadius=int(m * 0.05), maxRadius=int(m * 0.35))
+    if cs is None: return None, None
+    th = np.radians(np.arange(0, 360, 1.0))
+    best = None
+    for cx, cy, r in cs[0][:40]:
+        # refine: per angle, look for ink within +-4 px of r
+        hits, rr = [], []
+        for t in th:
+            ds = np.arange(-4, 5)
+            xs = np.clip((cx + (r + ds) * np.cos(t)).astype(int), 0, W - 1); ys = np.clip((cy + (r + ds) * np.sin(t)).astype(int), 0, H - 1)
+            v = ink[ys, xs]; inside = (0 <= cx + r * np.cos(t) < W) and (0 <= cy + r * np.sin(t) < H)
+            hits.append(v.any() and inside); rr.append(ds[v].mean() if v.any() else 0)
+        hits = np.array(hits); cov = hits.mean()
+        # paper just inside / outside the ring (ring is thin, not a part edge or filled disk)
+        def band(off):
+            xs = np.clip((cx + (r + off) * np.cos(th)).astype(int), 0, W - 1); ys = np.clip((cy + (r + off) * np.sin(th)).astype(int), 0, H - 1)
+            return ink[ys, xs].mean()
+        clear = max(band(-9), band(9))
+        if cov >= 0.72 and clear < 0.3:
+            if best is None or cov > best[3]: best = (cx, cy, r, cov, clear)
+    if best is None: return None, None
+    cx, cy, r, cov, clear = best
+    yy, xx = np.mgrid[0:H, 0:W]
+    d = np.hypot(xx - cx, yy - cy) - r
+    light = gray < 248                                  # scan anti-aliasing: the ring's grey edge too
+    ring = (np.abs(d) <= 5) & light
+    # keep crossings: a line crossing the ring has ink on BOTH sides of it along the same direction out
+    # from the centre (dotted shading beside the ring only on one side does not count)
+    ta = np.radians(np.arange(0, 360, 0.25)); prot = np.zeros(len(ta), bool)
+    for i, t in enumerate(ta):
+        def side(o0, o1):
+            os_ = np.arange(o0, o1 + 1)
+            xs = np.clip((cx + (r + os_) * np.cos(t)).astype(int), 0, W - 1); ys = np.clip((cy + (r + os_) * np.sin(t)).astype(int), 0, H - 1)
+            return ink[ys, xs].any()
+        prot[i] = side(-11, -7) and side(7, 11)
+    ang = (np.degrees(np.arctan2(yy - cy, xx - cx)) % 360 / 0.25).astype(int) % len(ta)
+    pw = np.convolve(np.r_[prot[-6:], prot, prot[:6]].astype(int), np.ones(13), "same")[6:-6] > 0   # +-1.5 deg
+    if (np.diff(np.r_[prot, prot[:1]].astype(int)) == 1).sum() < 2: return None, None   # a detail ring is crossed by the part
+    kill = ring & ~pw[ang]
+    # the callout's arrow / leader: small separate marks touching the ring from outside
+    rest = (ink & ~kill).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(rest, connectivity=8)
+    touch = (d > 3) & (d < 10)
+    for j in range(1, n):
+        x, y, w, h, a_ = st[j]
+        if max(w, h) > 0.22 * m: continue                # long lines and the part stay
+        comp = lab == j
+        if (comp & touch).any() and (d[comp] > -2).all():  # wholly outside the ring, touching it
+            kill |= cv2.dilate(comp.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    kill &= light
+    return kill, dict(cx=float(cx), cy=float(cy), r=float(r), cov=float(cov), clear=float(clear))
+
 def white_and_finish(img):  # img: PIL RGB of clip
     if a.white:
         from protect import part_edge
@@ -226,6 +285,13 @@ def white_and_finish(img):  # img: PIL RGB of clip
                 report["red_stamp_px"] = int(kill.sum())
     except Exception as e:
         report["red_stamp_error"] = str(e)
+    if a.clean:     # scans: a detail circle drawn round the neck (22oz sprayer 169-00-001-5)
+        try:
+            arr = np.asarray(img).copy(); k_, info_ = raster_detail_circle(cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY))
+            if k_ is not None:
+                arr[k_] = 255; img = Image.fromarray(arr); report["raster_detail_circle"] = {**info_, "px": int(k_.sum())}
+        except Exception as e:
+            report["raster_detail_circle_error"] = str(e)
     if a.dropred:   # red centre/section lines and markers (VPET sheets)
         arr = np.asarray(img).astype(int); r_, g_, b_ = arr[..., 0], arr[..., 1], arr[..., 2]
         arr[((r_ > 140) & (r_ - g_ > 60) & (r_ - b_ > 60)) | ((r_ > 180) & (r_ - g_ > 18) & (r_ - b_ > 18))] = 255
@@ -244,6 +310,9 @@ def white_and_finish(img):  # img: PIL RGB of clip
 
 # ---------- Front View ----------
 doc = fitz.open(a.pdf); p = doc[a.page - 1]; dm = p.derotation_matrix; cl = clip * dm
+# single capital letters as on the original page: a detail letter cut by the crop edge is removed by the
+# cut-text step before the detail-circle step looks for it (16oz Additive Oblong: "A" 2.6 pt above the crop)
+LETTERS0 = [fitz.Rect(w[:4]) for w in p.get_text("words") if re.fullmatch(r"[A-Z]", w[4])]
 # never cut the part: when the crop box slices through the part's own outline near an edge (e.g. the
 # bottom stopped just above the base to avoid a section-line arrow), grow that side to take in the
 # whole outline. Only small growth (GROW_MAX of the box size) so a neighbouring view is never pulled in.
@@ -352,12 +421,92 @@ if rm:
         p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED, text=fitz.PDF_REDACT_TEXT_NONE)
 report["leaders"] = len(probes); report["bubbles"] = len(leaders)
 
+def curve_pieces(it, n=16):
+    """A path item as line pieces that follow it (a bezier's control polygon is far off a circle),
+    plus the item's key entry so the protection mask leaves it out."""
+    if it[0] == "l": return [(it[1], it[2])]
+    p0, p1, p2, p3 = it[1], it[2], it[3], it[4]
+    pts = [p0 * (1 - t) ** 3 + p1 * 3 * (1 - t) ** 2 * t + p2 * 3 * (1 - t) * t * t + p3 * t ** 3
+           for t in (i / n for i in range(n + 1))]
+    return [(pts[i], pts[i + 1]) for i in range(n)] + [(p0, p3, "key")]
+
+def phantom_ellipses(page, cl):
+    """A detail circle / oval drawn as ONE closed path in a dash-dot (phantom) line style around the
+    neck (8COS24410, 8MR24410, 16MR28400, 500S45): no letter is needed, since centre lines are
+    straight and hidden lines use a plain dash. Returns line pieces."""
+    segs = []
+    for d in page.get_drawings():
+        dash = (d.get("dashes") or "").strip()
+        nums = re.findall(r"[\d.]+", dash.split("]")[0]) if dash.startswith("[") else []
+        if len(nums) < 4 or d.get("fill") is not None or not d.get("items"): continue
+        r = d["rect"]
+        if r.width < 20 or r.height < 12 or not r.intersects(cl): continue
+        pts = []
+        for it in d["items"]:
+            if it[0] not in ("l", "c"): break
+            pts += [q for pc in curve_pieces(it, 8) if len(pc) == 2 for q in pc]
+        else:
+            P = np.array([(q.x, q.y) for q in pts]); c = np.array([(r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2])
+            e = np.hypot((P[:, 0] - c[0]) / (r.width / 2), (P[:, 1] - c[1]) / (r.height / 2))
+            ang = np.degrees(np.arctan2((P[:, 1] - c[1]) / r.height, (P[:, 0] - c[0]) / r.width))
+            if e.std() < 0.03 and abs(e.mean() - 1) < 0.05 and len(np.unique(np.round(ang / 10))) >= 30:
+                for it in d["items"]: segs += curve_pieces(it)
+    return segs
+
+def orphan_arrows(page, cl, blanks, extra=()):
+    """Arrowheads whose leader runs into a blank box (its callout text is being blanked) or out of the
+    crop, or that touch a removed detail ring (`extra` pieces): the arrowhead and its leader go.
+    Followed along thin straight line pieces, up to 4 joined pieces. Dimension lines end at another
+    arrowhead inside the crop, so they stay. Returns line pieces."""
+    lines = []
+    for d in page.get_drawings():
+        if d.get("fill") is not None or (d.get("width") or 0) > 0.8: continue
+        for it in d["items"]:
+            if it[0] == "l" and abs(it[1] - it[2]) > 0.3: lines.append((it[1], it[2]))
+    ring = [q for pc in extra for q in pc[:2]]
+    near = lambda u, v, t: abs(u.x - v.x) <= t and abs(u.y - v.y) <= t
+    segs = []
+    for d in page.get_drawings():
+        r = d["rect"]
+        if d.get("fill") is None or not d.get("items") or len(d["items"]) > 4 or r.width > 14 or r.height > 14 \
+                or r.width < 1 or not (cl + (-2, -2, 2, 2)).intersects(r): continue
+        vs = [it[1] for it in d["items"]] + [d["items"][-1][-1]]
+        hit_ring = any(any(near(v, q, 2.5) for q in ring) for v in vs)
+        # the arrow's axis: from its tip (the vertex farthest from the others) back through the base
+        uv = []
+        for v in vs:
+            if not any(near(v, u, 0.05) for u in uv): uv.append(v)
+        cen = fitz.Point(sum(v.x for v in uv) / len(uv), sum(v.y for v in uv) / len(uv))
+        tip = max(uv, key=lambda v: abs(v - cen)); axis = cen - tip
+        axis = axis / max(abs(axis), 1e-6)
+        chain, ends, dirn = [], list(vs), axis
+        for _ in range(4):
+            nxt = [ln for ln in lines if ln not in chain and any(near(e, q, 1.2) for e in ends for q in ln)]
+            if not nxt: break
+            def score(l_):          # follow the piece that continues the arrow / previous piece
+                far_ = l_[1] if any(near(e, l_[0], 1.2) for e in ends) else l_[0]
+                near_ = l_[0] if far_ is l_[1] else l_[1]
+                v = far_ - near_; return (v.x * dirn.x + v.y * dirn.y) / max(abs(v), 1e-6)
+            ln = max(nxt, key=score)
+            if score(ln) < 0.2: break                  # nothing continues it (a corner of the part)
+            chain.append(ln)
+            far = ln[1] if any(near(e, ln[0], 1.2) for e in ends) else ln[0]
+            nr = ln[0] if far is ln[1] else ln[1]
+            dirn = (far - nr) / max(abs(far - nr), 1e-6); ends = [far]
+        if not chain: continue
+        end = ends[0]
+        into_blank = any((b_ + (-16, -16, 16, 16)).contains(end) for b_ in blanks)
+        if into_blank or not cl.contains(end) or hit_ring:
+            cx = sum(v.x for v in vs) / len(vs); cy = sum(v.y for v in vs) / len(vs)
+            segs += [(vs[i], vs[i + 1]) for i in range(len(vs) - 1)] + [(v, fitz.Point(cx, cy)) for v in vs] + chain
+    return segs
+
 def detail_callouts(page, cl, strict_letter=False):
     """Detail-view callout circles (the "A" circle around a neck finish): a closed chain of line /
     curve pieces whose points all lie at one distance from a centre, with a single capital letter
     just outside. Often drawn as ~200 short segments inside a bigger path, so circles are found by
     geometry, not per path. Returns (circle segments [(p0, p1)], letter rects)."""
-    words = [fitz.Rect(w[:4]) for w in page.get_text("words") if re.fullmatch(r"[A-Z]", w[4])]
+    words = list(LETTERS0)
     segs, letters = [], []
     for d in page.get_drawings():
         if d.get("fill") is not None or not d.get("items") or (d.get("width") or 0) > 0.8: continue
@@ -365,7 +514,11 @@ def detail_callouts(page, cl, strict_letter=False):
         def close_chain(ch):
             if len(ch) < 8: return
             pts = np.array([(q.x, q.y) for it in ch for q in (it[1], it[-1])])
-            c = pts.mean(0); rad = np.hypot(*(pts - c).T)
+            # least-squares circle fit: the mean of the points is off-centre when the ring has a gap
+            # (the letter and arrows sit in it: 8oz Boston round 8BR28N400)
+            A_ = np.c_[2 * pts, np.ones(len(pts))]
+            sol = np.linalg.lstsq(A_, (pts ** 2).sum(1), rcond=None)[0]
+            c = sol[:2]; rad = np.hypot(*(pts - c).T)
             R = rad.mean()
             if not 8 < R < 170 or rad.std() > 0.02 * R: return
             ang = np.degrees(np.arctan2(pts[:, 1] - c[1], pts[:, 0] - c[0]))
@@ -376,9 +529,7 @@ def detail_callouts(page, cl, strict_letter=False):
             if strict_letter:      # keep-all-text runs: only a letter sitting ON the ring (labels stay)
                 lab = [w for w in lab if abs(np.hypot((w.x0 + w.x1) / 2 - c[0], (w.y0 + w.y1) / 2 - c[1]) - R) < 0.2 * R]
             if not lab: return
-            segs.extend((it[1], it[-1]) if it[0] == "l" else (it[1], it[4]) for it in ch)
-            for it in ch:
-                if it[0] == "c": segs.extend([(it[1], it[2]), (it[2], it[3]), (it[3], it[4])])
+            for it in ch: segs.extend(curve_pieces(it))
             letters.append(lab[0]); found.append(lab[0])
         found = []
         for it in d["items"]:
@@ -393,6 +544,16 @@ def detail_callouts(page, cl, strict_letter=False):
                 if it[0] != "l": continue
                 if any(all((lr + (-14, -14, 14, 14)).contains(q) for q in (it[1], it[2])) for lr in found):
                     segs.append((it[1], it[2]))
+    # filled arrowheads drawn as their own small triangles beside the letter (8BR28N400)
+    if letters:
+        for d in page.get_drawings():
+            r = d["rect"]
+            if d.get("fill") is None or r.width > 9 or r.height > 9 or not d.get("items") or len(d["items"]) > 4: continue
+            if not any((lr + (-14, -14, 14, 14)).intersects(r) for lr in letters): continue
+            pts = [it[1] for it in d["items"]] + [d["items"][-1][-1]]
+            cx = sum(q.x for q in pts) / len(pts); cy = sum(q.y for q in pts) / len(pts)
+            for i in range(len(pts) - 1):
+                segs.append((pts[i], pts[i + 1])); segs.append((pts[i], fitz.Point(cx, cy)))
     return segs, letters
 
 def detail_boxes(page, cl, strict_letter=False):
@@ -400,7 +561,7 @@ def detail_boxes(page, cl, strict_letter=False):
     spaced, axis-aligned dashes forming a rectangle, with a single capital letter next to it.
     The dashes are often pieces inside the part's own path, so they are found by geometry.
     Returns (dash segments [(p0, p1)], letter rects)."""
-    words = [fitz.Rect(w[:4]) for w in page.get_text("words") if re.fullmatch(r"[A-Z]", w[4])]
+    words = list(LETTERS0)
     hs, vs = collections.defaultdict(list), collections.defaultdict(list)
     H, V = [], []                       # finished runs: (fixed coord, start, end, segments)
     for d in page.get_drawings():
@@ -485,13 +646,24 @@ def detail_ellipses(page, cl, tries=2500):
     if len(P) < 12: return []
     mids = np.array([pp.mean(0) for _, pp in P]).astype(np.float32)
     rng = np.random.default_rng(0); best = None
-    for _ in range(tries):
-        try: e = cv2.fitEllipse(mids[rng.choice(len(P), 5, replace=False)])
+    # sample pools: all pieces, and each group of same-length pieces (a dash-dot oval's long dashes
+    # share one length; among ~600 small pieces random picks almost never take 5 of its ~40: 188FRN70)
+    lens = np.array([np.hypot(*np.diff(pp, axis=0).T).sum() for _, pp in P])
+    pools = [np.arange(len(P))]
+    for L in np.unique(np.round(lens[lens > 3] / 0.5)):
+        g = np.where(np.abs(lens - L * 0.5) <= 0.35)[0]
+        if len(g) >= 8: pools.append(g)
+    draws = [pools[0]] * tries + [g for g in pools[1:] for _ in range(400)]
+    for pool in draws:
+        try: e = cv2.fitEllipse(mids[rng.choice(pool, 5, replace=False)])
         except Exception: continue
         (cx, cy), (w, h), _ = e
         if not (np.isfinite([cx, cy, w, h]).all() and 20 < min(w, h) and max(w, h) < 600): continue
-        n = int((_ell_dist(mids, e)[0] < 1.5).sum())
-        if best is None or n > best[1]: best = (e, n)
+        if max(w, h) > 4.5 * min(w, h): continue     # a long thin "ellipse" through thread lines (8J89, 188FRN)
+        dd, aa = _ell_dist(mids, e); ok = dd < 1.5
+        cov = len(np.unique(np.round(np.degrees(aa[ok]) / 10)))   # how far round, not how many pieces
+        n = int(ok.sum())
+        if best is None or (cov, n) > best[2]: best = (e, n, (cov, n))
     if best is None or best[1] < 12: return []
     e = best[0]
     inl = [i for i, (_, pp) in enumerate(P) if _ell_dist(pp, e)[0].max() < 1.5]
@@ -593,11 +765,15 @@ def whiten_segments(page, img, segs, width_px=7):
     """Whiten line pieces in the rendered image; every OTHER drawn piece and all text are drawn to a
     protection mask first, so lines crossing them stay whole."""
     key = lambda p0, p1: (round(p0.x, 2), round(p0.y, 2), round(p1.x, 2), round(p1.y, 2))
-    kill_keys = {key(p0, p1) for p0, p1 in segs}
+    kill_keys = {key(s_[0], s_[1]) for s_ in segs}
     mdoc = fitz.open(); mq = mdoc.new_page(width=page.mediabox.width, height=page.mediabox.height)
     sh = mq.new_shape()
     for d in page.get_drawings():
         if not (d["rect"] + (-2, -2, 2, 2)).intersects(clip * page.derotation_matrix): continue
+        c_ = d.get("color")
+        if c_ and len(c_) == 3 and max(c_) - min(c_) > 0.3 and d.get("fill") is None: continue
+        # coloured strokes (green dimension / red centre lines) are not the part and go later anyway;
+        # protecting them left bits of a detail ring where they cross it (16oz Additive Oblong)
         drew = False
         for it in d["items"]:
             if it[0] == "l":
@@ -616,7 +792,9 @@ def whiten_segments(page, img, segs, width_px=7):
     mp = mq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
     other = np.frombuffer(mp.samples, np.uint8).reshape(mp.height, mp.width) < 128
     gm = Image.new("L", img.size, 0); dg = ImageDraw.Draw(gm)
-    for p0, p1 in segs:
+    for s_ in segs:
+        if len(s_) > 2: continue                           # key only: a curve's chord (its pieces follow)
+        p0, p1 = s_[0], s_[1]
         q0, q1 = p0 * RM, p1 * RM
         a0, a1 = ((q0.x - clip.x0) * S, (q0.y - clip.y0) * S), ((q1.x - clip.x0) * S, (q1.y - clip.y0) * S)
         dg.line([a0, a1], fill=255, width=width_px)
@@ -693,6 +871,8 @@ csegs, cletters = detail_callouts(p, cl, strict_letter=a.keepall)
 bsegs, bletters = detail_boxes(p, cl, strict_letter=a.keepall)       # dashed square "A" frames
 report["detail_boxes"] = len(bletters)
 esegs = detail_ellipses(p, cl)                                         # dashed "see detail" ovals
+psegs = phantom_ellipses(p, cl)                                        # one dash-dot closed circle/oval
+report["detail_phantom"] = int(bool(psegs)); esegs = esegs + psegs
 report["detail_ovals"] = int(bool(esegs)); bsegs = bsegs + esegs
 csegs, cletters = csegs + bsegs, cletters + bletters
 if cletters:                                   # the letter next to the circle is real text: redact it
@@ -700,6 +880,9 @@ if cletters:                                   # the letter next to the circle i
     p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                        text=fitz.PDF_REDACT_TEXT_REMOVE)
 report["detail_circles"] = len(cletters) - len(bletters)
+_bl = [fitz.Rect(*map(float, b_.split(","))) * dm for b_ in a.white.split(";")] if a.white else []
+osegs = orphan_arrows(p, cl, _bl, extra=esegs + [s_ for s_ in csegs if len(s_) == 2])
+report["orphan_arrows"] = len(osegs); csegs = csegs + osegs
 
 if a.strip:
     touch_one_by_one(p, safe_probes(p, [fitz.Rect(*map(float, b.split(","))) * dm for b in a.strip.split(";")]), text=True)

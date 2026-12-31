@@ -484,3 +484,30 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
 - make2 blank boxes: the part-edge protection found the black turkey (the jar lines are pale), so the turkey's
   contour survived the blank box. When the protected shape lies wholly inside a blank box it is artwork, not the
   part: nothing in that box is protected (`white_box_artwork`).
+
+### Detail circle with a gap (8oz Boston round 8BR28N400)
+- The "A" detail circle was missed: its ring has a gap where the letter and arrows sit, so the centre taken as
+  the mean of its points was off and the radius looked uneven (spread 0.83 pt vs limit 0.61). The centre now
+  comes from a least-squares circle fit.
+- The callout's arrowheads drawn as separate small filled triangles within 14 pt of the letter are removed too.
+- Full-page check on 22 earlier test drawings: only this one changed.
+
+### Detail circles: nine more misses (8COS24410/24415, 8J89, 8MR24410, 16MR28400, 22oz sprayer, 188FRN70, 500S45, 45862-8)
+- `phantom_ellipses`: one closed circle/oval drawn in a dash-dot (phantom) line style crossing the crop is a
+  detail callout without needing a letter (centre lines are straight; hidden lines use a plain dash).
+- `curve_pieces`: removed curves are erased along the curve (sampled), not along chords / control polygon.
+- `orphan_arrows`: an arrowhead (filled, ≤14 pt) is followed along its leader (the piece continuing the arrow's
+  direction, up to 4 pieces); if the leader ends within 16 pt of a blank box, leaves the crop, or the arrowhead
+  touches a removed ring, the arrowhead and leader go. Dimension lines end at another arrowhead and stay.
+- `detail_ellipses` (dashes as separate pieces): candidates longer than 4.5:1 are rejected (they ran through
+  thread lines), the best is chosen by how far round it is covered, and 5-piece samples are also drawn from
+  groups of same-length pieces (a dash-dot oval's dashes share one length; among ~600 pieces random picks
+  never hit it: 188FRN70).
+- Detail letters are taken from the page before any removal (`LETTERS0`): a letter cut by the crop edge was
+  deleted by the cut-text step first (45862-8).
+- `whiten_segments`: coloured strokes (green dimension, red centre lines) no longer protect pixels; they left
+  bits of the ring where they crossed it.
+- Scans (`--clean`): `raster_detail_circle` finds a thin ring (Hough) drawn ≥72% round with clear paper
+  beside it and crossed by ≥2 lines, erases it (also its grey edge) except where a line crosses it (ink on
+  both sides along the radius), and removes small separate marks touching it from outside (its arrow).
+- Regression: 12 earlier test crops pixel-identical; scan detector fired on none of 4 scan crops.
