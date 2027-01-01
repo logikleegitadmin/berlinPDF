@@ -150,7 +150,93 @@ def restore_gone(page, cand):
     gone = [d for d in cand if _key(d) not in now]
     if gone: redraw(page, gone); report["part_restored"] = report.get("part_restored", 0) + len(gone)
 
-_HM = []
+_OM = []
+def outline_mask():
+    """The part's outline from the page's original vector lines: line ink with the open sheet on one side
+    and an enclosed area (the part's inside) on the other. Cached."""
+    if _OM: return _OM[0]
+    hd = fitz.open(); hq = hd.new_page(width=p.mediabox.width, height=p.mediabox.height); hs = hq.new_shape()
+    # one line weight for everything (296893): the part's outline is the line ink that has the open
+    # sheet on one side and an enclosed area (the part's inside) on the other. Extension lines and
+    # leaders have the open sheet on both sides; letters only enclose tiny holes. Drawn from the page
+    # as it was before any removal (probes broke the finish apart). Joining pieces end to end failed
+    # here: the finish corners, walls and body sides are separate pieces with gaps.
+    if not DRAW0: DRAW0.extend(p.get_drawings())
+    _z = cl + (-20, -20, 20, 20)
+    # leader / dimension lines: a straight line with one end in a small filled arrowhead, running along
+    # the arrow's axis. Left out: a leader ending on the part closes a small area against it, which then
+    # looked like the part's inside and moved the "outline" onto the leader (296893 R18.31 leader)
+    heads_ = []
+    for d in DRAW0:
+        r_ = d["rect"]
+        if d.get("fill") is None or not d.get("items") or max(r_.width, r_.height) > 14 or r_.x1 < _z.x0 or r_.x0 > _z.x1 or r_.y1 < _z.y0 or r_.y0 > _z.y1: continue
+        vs_ = [it[1] for it in d["items"]] + [d["items"][-1][-1]]
+        cen_ = fitz.Point(sum(v.x for v in vs_) / len(vs_), sum(v.y for v in vs_) / len(vs_))
+        tip_ = max(vs_, key=lambda v: abs(v - cen_)); ax_ = cen_ - tip_
+        if abs(ax_) > 0.3: heads_.append((r_ + (-1, -1, 1, 1), ax_ / abs(ax_)))
+    def _arrowed(a_, b_):
+        v = b_ - a_; L = abs(v)
+        if L < 6: return False
+        for hr, ax in heads_:
+            for e, o in ((a_, b_), (b_, a_)):
+                if hr.contains(e) and not hr.contains(o) and abs(((o - e).x * ax.x + (o - e).y * ax.y) / L) > 0.9: return True
+        return False
+    for d in DRAW0:          # (straight walls have an empty rect, which Rect.intersects never matches)
+        r_ = d["rect"]
+        if d.get("fill") is not None or not d.get("width") or r_.x1 < _z.x0 or r_.x0 > _z.x1 or r_.y1 < _z.y0 or r_.y0 > _z.y1: continue
+        if (d.get("dashes") or "[] 0").replace(" ", "")[:2] != "[]": continue          # centre lines
+        for it in d["items"]:
+            if it[0] == "l" and _arrowed(it[1], it[2]): continue
+            if it[0] == "l": hs.draw_line(it[1], it[2])
+            elif it[0] == "c": hs.draw_bezier(it[1], it[2], it[3], it[4])
+            elif it[0] == "re": hs.draw_rect(it[1])
+        hs.finish(width=max(d["width"], 0.5), color=(0, 0, 0), closePath=False)
+    hs.commit(); hq.set_rotation(p.rotation)
+    hp = hq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
+    # filled shapes on their own layer: only for bridging gaps (the wall line stops under filled marks)
+    fq = hd.new_page(width=p.mediabox.width, height=p.mediabox.height); fs = fq.new_shape()
+    for d in DRAW0:
+        r_ = d["rect"]
+        if d.get("fill") is None or r_.x1 < _z.x0 or r_.x0 > _z.x1 or r_.y1 < _z.y0 or r_.y0 > _z.y1: continue
+        for it in d["items"]:
+            if it[0] == "l": fs.draw_line(it[1], it[2])
+            elif it[0] == "c": fs.draw_bezier(it[1], it[2], it[3], it[4])
+            elif it[0] == "re": fs.draw_rect(it[1])
+            elif it[0] == "qu": fs.draw_quad(it[1])
+        fs.finish(fill=(0, 0, 0), color=None, even_odd=bool(d.get("even_odd")), closePath=True)
+    fs.commit(); fq.set_rotation(p.rotation)
+    fp_ = fq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
+    import cv2 as _cv
+    fill_ink = np.frombuffer(fp_.samples, np.uint8).reshape(fp_.height, fp_.width) < 160
+    ink = (np.frombuffer(hp.samples, np.uint8).reshape(hp.height, hp.width) < 160).astype(np.uint8)
+    ink = _cv.dilate(ink, np.ones((3, 3), np.uint8))                 # seal hairline gaps between pieces
+    H_, W_ = ink.shape
+    n_, lab_, st_, _ = _cv.connectedComponentsWithStats((ink == 0).astype(np.uint8), connectivity=4)
+    border = set(np.unique(np.concatenate([lab_[0], lab_[-1], lab_[:, 0], lab_[:, -1]]))) - {0}
+    outside = np.isin(lab_, list(border))
+    s2 = (DPI / 72.0) ** 2
+    big_ = [k for k in range(1, n_) if k not in border and st_[k, 4] >= 60 * s2]   # >= ~8x8 pt enclosed
+    inside = np.isin(lab_, big_) if big_ else np.zeros_like(outside)
+    # reach across the widest line: an edge pixel sees the open sheet on one side and the inside on the other
+    _mw = max([d.get("width") or 0 for d in DRAW0 if d.get("fill") is None] + [0.5])
+    _rc = int(min(_mw, 3) * S / 2) + 4; k5 = np.ones((2 * _rc + 1, 2 * _rc + 1), np.uint8)
+    edge = (ink > 0) & (_cv.dilate(outside.astype(np.uint8), k5) > 0) & (_cv.dilate(inside.astype(np.uint8), k5) > 0)
+    # where marks sit against the wall (BOT1032 embossed letters on the shoulder taper) the wall has no open
+    # inside next to it: bridge such gaps along the outline, on the line ink under the bridge (the letters can stick out past the wall)
+    # (a round brush never bridges a gap in a thin straight line: line brushes at 12 angles, 15 pt long,
+    # run at a third of the size)
+    _sc = 3; e_s = _cv.resize(_cv.dilate(edge.astype(np.uint8), np.ones((3, 3), np.uint8)), (W_ // _sc, H_ // _sc), interpolation=_cv.INTER_AREA) > 0
+    L_ = int(15 * S / _sc) | 1; acc = np.zeros(e_s.shape, bool)
+    for ang in range(0, 180, 15):
+        kk = np.zeros((L_, L_), np.uint8); c_ = L_ // 2; t_ = np.radians(ang)
+        _cv.line(kk, (int(c_ - c_ * np.cos(t_)), int(c_ - c_ * np.sin(t_))), (int(c_ + c_ * np.cos(t_)), int(c_ + c_ * np.sin(t_))), 1, 1)
+        acc |= _cv.morphologyEx(e_s.astype(np.uint8), _cv.MORPH_CLOSE, kk) > 0
+    bridged = _cv.resize((acc & ~e_s).astype(np.uint8), (W_, H_), interpolation=_cv.INTER_NEAREST) > 0   # the gaps only
+    edge = edge | (bridged & ((ink > 0) | fill_ink))
+    _OM.append(_cv.dilate(edge.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+    return _OM[0]
+
+_HM = []; _HM_SINGLE = []; TRIMBOX = []
 def heavy_mask():
     """Pixels of the part's lines at the sheet's heavy weight (minus removed rings / arrows), so blank
     boxes and word paint-overs never cut them. Cached; empty when no heavy weight is known."""
@@ -165,10 +251,42 @@ def heavy_mask():
                 if it[0] == "l": hs.draw_line(it[1], it[2])
                 elif it[0] == "c": hs.draw_bezier(it[1], it[2], it[3], it[4])
             hs.finish(width=HEAVY_W + 1.0, color=(0, 0, 0), closePath=False)
+    else:
+        # one line weight for everything (296893): the outline found from the vector lines (outline_mask)
+        _HM_SINGLE[:] = [True]; _HM.append(outline_mask()); return _HM[0]
     hs.commit(); hq.set_rotation(p.rotation)
     hp = hq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
     _HM.append(np.frombuffer(hp.samples, np.uint8).reshape(hp.height, hp.width) < 128)
     return _HM[0]
+
+def on_outline(d, need=0.7):
+    """Most of this stroke path lies on the part-outline mask (heavy_mask, one-weight sheets)."""
+    hv = heavy_mask()
+    if not hv.any(): return False
+    rm_ = p.rotation_matrix; pts = []
+    for it in d["items"]:
+        if it[0] == "l": pts += [it[1] + (it[2] - it[1]) * (t / 8) for t in range(9)]
+        elif it[0] == "c":
+            for t in range(9):
+                t_ = t / 8; u = 1 - t_
+                pts.append(it[1] * (u ** 3) + it[2] * (3 * u * u * t_) + it[3] * (3 * u * t_ * t_) + it[4] * (t_ ** 3))
+    if not pts: return False
+    hit = 0
+    for q in pts:
+        q = q * rm_; x, y = int((q.x - clip.x0) * S), int((q.y - clip.y0) * S)
+        if 0 <= y < hv.shape[0] and 0 <= x < hv.shape[1] and hv[max(0, y - 2):y + 3, max(0, x - 2):x + 3].any(): hit += 1
+    return hit >= need * len(pts)
+
+def aimed_at(d, r, tol=0.5):
+    """A straight path running through the probe's centre is the leader the probe was put on, even when
+    it closes a small area against the part (296893: the R18.31 leader, shoulder and a dimension line)."""
+    if any(it[0] != "l" for it in d["items"]): return False
+    c = (r.tl + r.br) / 2
+    for it in d["items"]:
+        a_, b_ = it[1], it[2]; v = b_ - a_; L = v.x * v.x + v.y * v.y
+        t = 0 if L == 0 else max(0, min(1, ((c.x - a_.x) * v.x + (c.y - a_.y) * v.y) / L))
+        if abs(c - (a_ + v * t)) <= tol: return True
+    return False
 
 def touch_one_by_one(page, rects, text):
     """Apply REMOVE_IF_TOUCHED redactions ONE AT A TIME. Applied together, MuPDF removed shapes
@@ -181,6 +299,10 @@ def touch_one_by_one(page, rects, text):
         before = [d for d in part_paths(page) if (d["rect"] + (-1, -1, 1, 1)).intersects(r)]
         _bk = {_key(d) for d in before}
         before += [d for d in chained_part_pieces(page, [r], touched=True) if _key(d) not in _bk]   # short corner arcs too
+        if HEAVY_W is None:      # one line weight: pieces lying on the part's outline (296893: the R1 leader
+            _bk = {_key(d) for d in before}          # probe took the finish's top-left corner arc)
+            before += [d for d in page.get_drawings() if d.get("fill") is None and d.get("width") and _key(d) not in _bk
+                       and (d["rect"] + (-1, -1, 1, 1)).intersects(r) and on_outline(d) and not aimed_at(d, r)]
         page.add_redact_annot(r, fill=None)
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
                               text=fitz.PDF_REDACT_TEXT_REMOVE if text else fitz.PDF_REDACT_TEXT_NONE)
@@ -218,6 +340,16 @@ def raster_detail_circle(gray, debug=None):
             if best is None or cov > best[3]: best = (cx, cy, r, cov, clear)
     if best is None: return None, None
     cx, cy, r, cov, clear = best
+    # a ring holding most of the drawing is the part itself (can end top view: concentric rings round the
+    # tab), not a detail callout on it
+    # a second full ring round the same centre (can end top view: concentric rings round the tab) means
+    # the circle is the part itself, not a detail callout on it
+    for rr_ in np.arange(r + 6, r + 0.25 * m, 2):
+        xs_ = np.round(cx + rr_ * np.cos(th)).astype(int); ys_ = np.round(cy + rr_ * np.sin(th)).astype(int)
+        ok_ = (xs_ >= 1) & (xs_ < W - 1) & (ys_ >= 1) & (ys_ < H - 1)
+        if ok_.mean() < 0.9: break
+        hit = ink[ys_[ok_], xs_[ok_]] | ink[ys_[ok_] - 1, xs_[ok_]] | ink[ys_[ok_] + 1, xs_[ok_]] | ink[ys_[ok_], xs_[ok_] - 1] | ink[ys_[ok_], xs_[ok_] + 1]
+        if hit.mean() >= 0.9: return None, {"skipped": "concentric ring", "r": float(r), "r_outer": float(rr_)}
     yy, xx = np.mgrid[0:H, 0:W]
     d = np.hypot(xx - cx, yy - cy) - r
     light = gray < 248                                  # scan anti-aliasing: the ring's grey edge too
@@ -264,7 +396,7 @@ def white_and_finish(img):  # img: PIL RGB of clip
                 keep = np.zeros_like(keep); report["white_box_artwork"] = True
         # nor the part's own inner lines (threads, neck ring): lines at the sheet's heavy outline weight
         # (6oz OCS cylinder: a box meant for the detail ring blanked the threads inside the silhouette)
-        if HEAVY_W:
+        if True:
             hv = heavy_mask()
             h_, w_ = min(hv.shape[0], keep.shape[0]), min(hv.shape[1], keep.shape[1])
             keep = keep.copy(); keep[:h_, :w_] |= hv[:h_, :w_]
@@ -368,7 +500,8 @@ def white_and_finish(img):  # img: PIL RGB of clip
     if not a.noborder: img = drop_border_bits(img)
     g = np.asarray(img.convert("L")); ys, xs = np.where(g < 200)   # trim empty margins left by removed labels
     if len(ys):
-        mg = 40; img = img.crop((max(0, xs.min()-mg), max(0, ys.min()-mg), min(g.shape[1], xs.max()+mg), min(g.shape[0], ys.max()+mg)))
+        mg = 40; _tb = (max(0, xs.min()-mg), max(0, ys.min()-mg), min(g.shape[1], xs.max()+mg), min(g.shape[0], ys.max()+mg))
+        img = img.crop(_tb); TRIMBOX[:] = [_tb]
     if a.rot: img = img.rotate(-a.rot, expand=True, fillcolor="white")
     if a.wfrac:   # white boxes in fractions of the finished image: fx0,fy0,fx1,fy1;...
         d = ImageDraw.Draw(img)
@@ -413,6 +546,7 @@ for _x in p.get_xobjects():
 # single capital letters as on the original page: a detail letter cut by the crop edge is removed by the
 # cut-text step before the detail-circle step looks for it (16oz Additive Oblong: "A" 2.6 pt above the crop)
 LETTERS0 = [fitz.Rect(w[:4]) for w in p.get_text("words") if re.fullmatch(r"[A-Z]", w[4])]
+DRAW0 = p.get_drawings()        # the page's drawings before any removal: part-line chains (heavy_mask) are joined on these
 # never cut the part: when the crop box slices through the part's own outline near an edge (e.g. the
 # bottom stopped just above the base to avoid a section-line arrow), grow that side to take in the
 # whole outline. Only small growth (GROW_MAX of the box size) so a neighbouring view is never pulled in.
@@ -545,26 +679,47 @@ def curve_pieces(it, n=16):
     return [(pts[i], pts[i + 1]) for i in range(n)] + [(p0, p3, "key")]
 
 def phantom_ellipses(page, cl):
-    """A detail circle / oval drawn as ONE closed path in a dash-dot (phantom) line style around the
-    neck (8COS24410, 8MR24410, 16MR28400, 500S45): no letter is needed, since centre lines are
-    straight and hidden lines use a plain dash. Returns line pieces."""
-    segs = []
+    """A detail circle / oval drawn in a dash-dot (phantom) line style around the neck (8COS24410,
+    8MR24410, 16MR28400, 500S45): one closed path, or several arcs whose ends meet (200S38PET: the oval
+    in three arcs). No letter is needed, since centre lines are straight and hidden lines use a plain
+    dash. Returns line pieces."""
+    cand = []
     for d in page.get_drawings():
         dash = (d.get("dashes") or "").strip()
         nums = re.findall(r"[\d.]+", dash.split("]")[0]) if dash.startswith("[") else []
         if len(nums) < 4 or d.get("fill") is not None or not d.get("items"): continue
+        if any(it[0] not in ("l", "c") for it in d["items"]): continue
         r = d["rect"]
-        if r.width < 20 or r.height < 12 or not r.intersects(cl): continue
-        pts = []
-        for it in d["items"]:
-            if it[0] not in ("l", "c"): break
-            pts += [q for pc in curve_pieces(it, 8) if len(pc) == 2 for q in pc]
-        else:
-            P = np.array([(q.x, q.y) for q in pts]); c = np.array([(r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2])
-            e = np.hypot((P[:, 0] - c[0]) / (r.width / 2), (P[:, 1] - c[1]) / (r.height / 2))
-            ang = np.degrees(np.arctan2((P[:, 1] - c[1]) / r.height, (P[:, 0] - c[0]) / r.width))
-            if e.std() < 0.03 and abs(e.mean() - 1) < 0.05 and len(np.unique(np.round(ang / 10))) >= 30:
-                for it in d["items"]: segs += curve_pieces(it)
+        if max(r.width, r.height) < 8 or not (r + (-40, -40, 40, 40)).intersects(cl): continue
+        pts = [q for it in d["items"] for pc in curve_pieces(it, 8) if len(pc) == 2 for q in pc]
+        P = np.array([(q.x, q.y) for q in pts])
+        # not a straight line (centre lines): points spread away from their best-fit line
+        c0 = P - P.mean(0); sv = np.linalg.svd(c0, compute_uv=False)
+        if len(sv) < 2 or sv[1] < 0.05 * sv[0]: continue
+        cand.append((d, P))
+    # join arcs whose end points meet (within 3 pt)
+    n = len(cand); par = list(range(n))
+    def f(i):
+        while par[i] != i: par[i] = par[par[i]]; i = par[i]
+        return i
+    ends = [(c[0]["items"][0][1], c[0]["items"][-1][-1]) for c in cand]
+    for i in range(n):
+        for k in range(i + 1, n):
+            if any(abs(a.x - b.x) <= 3 and abs(a.y - b.y) <= 3 for a in ends[i] for b in ends[k]): par[f(i)] = f(k)
+    groups = {}
+    for i in range(n): groups.setdefault(f(i), []).append(i)
+    segs = []
+    for g in groups.values():
+        P = np.vstack([cand[i][1] for i in g])
+        x0, y0 = P.min(0); x1, y1 = P.max(0)
+        w, h = x1 - x0, y1 - y0
+        if w < 20 or h < 12 or not fitz.Rect(x0, y0, x1, y1).intersects(cl): continue
+        c = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+        e = np.hypot((P[:, 0] - c[0]) / (w / 2), (P[:, 1] - c[1]) / (h / 2))
+        ang = np.degrees(np.arctan2((P[:, 1] - c[1]) / h, (P[:, 0] - c[0]) / w))
+        if e.std() < 0.03 and abs(e.mean() - 1) < 0.05 and len(np.unique(np.round(ang / 10))) >= 30:
+            for i in g:
+                for it in cand[i][0]["items"]: segs += curve_pieces(it)
     return segs
 
 def orphan_arrows(page, cl, blanks, extra=()):
@@ -580,10 +735,22 @@ def orphan_arrows(page, cl, blanks, extra=()):
     ring = [q for pc in extra for q in pc[:2]]
     near = lambda u, v, t: abs(u.x - v.x) <= t and abs(u.y - v.y) <= t
     segs = []
+    # each closed piece of a filled path is a candidate: some sheets put all arrowheads in one path (71-0027F)
+    heads = []
     for d in page.get_drawings():
-        r = d["rect"]
-        if d.get("fill") is None or not d.get("items") or len(d["items"]) > 4 or r.width > 14 or r.height > 14 \
-                or r.width < 1 or not (cl + (-2, -2, 2, 2)).intersects(r): continue
+        if d.get("fill") is None or not d.get("items"): continue
+        piece, last = [], None
+        for it in d["items"] + [None]:
+            if it is None or it[0] not in ("l", "c") or (last is not None and abs(it[1].x - last.x) + abs(it[1].y - last.y) > 0.05):
+                if piece: heads.append(piece)
+                piece, last = [], None
+                if it is None or it[0] not in ("l", "c"): continue
+            piece.append(it); last = it[-1]
+    for items in heads:
+        r = fitz.Rect(items[0][1], items[0][1])
+        for it in items: r |= it[-1]; r |= it[1]
+        if len(items) > 4 or r.width > 14 or r.height > 14 or max(r.width, r.height) < 1 or not (cl + (-2, -2, 2, 2)).intersects(r): continue
+        d = {"items": items, "rect": r}
         vs = [it[1] for it in d["items"]] + [d["items"][-1][-1]]
         hit_ring = any(any(near(v, q, 2.5) for q in ring) for v in vs)
         # the arrow's axis: from its tip (the vertex farthest from the others) back through the base
@@ -622,9 +789,12 @@ def sheet_lines(page, cl):
     segs = []
     for d in page.get_drawings():
         if d.get("fill") is not None or (d.get("dashes") or "[] 0").replace(" ", "")[:2] != "[]": continue
+        pieces = []
         for it in d["items"]:
-            if it[0] != "l": continue
-            p0, p1 = it[1], it[2]
+            if it[0] == "l": pieces.append((it[1], it[2]))
+            elif it[0] == "re":      # a frame drawn as one rectangle (296893: top edge 2.4 pt inside the crop)
+                r_ = it[1]; pieces += [(r_.tl, r_.tr), (r_.tr, r_.br), (r_.br, r_.bl), (r_.bl, r_.tl)]
+        for p0, p1 in pieces:
             if abs(p0.x - p1.x) < 0.3 and cl.x0 < p0.x < cl.x1 and min(p0.y, p1.y) < cl.y0 - 1 and max(p0.y, p1.y) > cl.y1 + 1:
                 segs.append((p0, p1))
             elif abs(p0.y - p1.y) < 0.3 and cl.y0 < p0.y < cl.y1 and min(p0.x, p1.x) < cl.x0 - 1 and max(p0.x, p1.x) > cl.x1 + 1:
@@ -830,6 +1000,23 @@ def detail_ellipses(page, cl, tries=2500):
                         segs.append((it[1], it[2]))
     return segs
 
+def largest_piece_area(d):
+    """Area of the biggest closed piece of a filled path (shoelace per sub-path). A path holding many
+    small arrowheads spread over the sheet has a huge bounding box but only tiny pieces (71-0027F)."""
+    best, poly, last = 0.0, [], None
+    def close(poly):
+        if len(poly) < 3: return 0.0
+        return abs(sum(poly[i][0] * poly[(i + 1) % len(poly)][1] - poly[(i + 1) % len(poly)][0] * poly[i][1] for i in range(len(poly)))) / 2
+    for it in d["items"]:
+        if it[0] == "re": best = max(best, close(poly), abs(it[1].get_area())); poly, last = [], None; continue
+        if it[0] == "qu": best = max(best, close(poly), abs(fitz.Rect(it[1].rect).get_area())); poly, last = [], None; continue
+        p0, pe = it[1], it[-1]
+        if last is None or abs(p0.x - last.x) + abs(p0.y - last.y) > 0.05:
+            best = max(best, close(poly)); poly = [(p0.x, p0.y)]
+        if it[0] == "c": poly += [(it[2].x, it[2].y), (it[3].x, it[3].y)]
+        poly.append((pe.x, pe.y)); last = pe
+    return max(best, close(poly))
+
 def brand_callout_paths(page, cl):
     """Coloured "zoom" callout over the part (Classic Containers: a navy disk behind the neck, a dashed
     navy circle and leader lines to the detail view): a big filled shape in a strong colour that
@@ -838,7 +1025,7 @@ def brand_callout_paths(page, cl):
     D = page.get_drawings(); colours = []
     for d in D:
         f, r = d.get("fill"), d["rect"]
-        if sat(f) and r.intersects(cl) and r.get_area() >= 400 and r.width < 0.9 * cl.width + 200:
+        if sat(f) and r.intersects(cl) and r.get_area() >= 400 and r.width < 0.9 * cl.width + 200 and largest_piece_area(d) >= 400:
             inside = (fitz.Rect(r) & cl).get_area()
             if inside >= 0.1 * r.get_area(): colours.append(f)
     if not colours: return []
@@ -912,7 +1099,13 @@ def whiten_segments(page, img, segs, width_px=7):
             elif it[0] == "c":
                 if key(it[1], it[4]) in kill_keys: continue
                 sh.draw_bezier(it[1], it[2], it[3], it[4]); drew = True
-            elif it[0] == "re": sh.draw_rect(it[1]); drew = True
+            elif it[0] == "re":
+                r_ = it[1]; ed = [(r_.tl, r_.tr), (r_.tr, r_.br), (r_.br, r_.bl), (r_.bl, r_.tl)]
+                if any(key(e0, e1) in kill_keys for e0, e1 in ed):     # a frame edge going (sheet_lines)
+                    for e0, e1 in ed:
+                        if key(e0, e1) not in kill_keys: sh.draw_line(e0, e1)
+                else: sh.draw_rect(r_)
+                drew = True
             elif it[0] == "qu": sh.draw_quad(it[1]); drew = True
         if drew:
             sh.finish(width=max(d.get("width") or 0, 0.4) + 0.5, color=(0, 0, 0),
@@ -1109,6 +1302,21 @@ if rm:
 KEEPPIX[:] = [((r.x0-clip.x0)*S, (r.y0-clip.y0)*S, (r.x1-clip.x0)*S, (r.y1-clip.y0)*S) for r in keep if r.intersects(clip)]
 img = white_and_finish(img)
 fpath = os.path.join(a.fdir, base + " - Front View.jpg"); img.save(fpath, quality=92)
+# hand the part-outline mask (outline_mask) to postfix.py, whose review white-outs
+# ("stray fragment near the finish") otherwise erased the finish corners and the shoulder
+import tempfile, hashlib
+_kp = os.path.join(tempfile.gettempdir(), "fvkeep_" + hashlib.md5(os.path.abspath(fpath).encode()).hexdigest() + ".png")
+try:
+    if os.path.exists(_kp): os.remove(_kp)
+    _hv = outline_mask()        # every vector sheet (BOT1032: postfix's own part edge ran along the 9.790
+    if _hv.any():               # dimension line, so an artwork box erased the left shoulder taper)
+        _mi = Image.fromarray((_hv * 255).astype(np.uint8))          # same trim and turn as the image
+        if TRIMBOX: _mi = _mi.crop(TRIMBOX[0])
+        if a.rot: _mi = _mi.rotate(-a.rot, expand=True, fillcolor=0)
+        if _mi.size == img.size: _mi.save(_kp); report["part_mask"] = True
+        else: report["part_mask_size"] = [list(_mi.size), list(img.size)]
+except Exception as e_:
+    report["part_mask_error"] = str(e_)[:200]
 report["front"] = img.size
 
 # ---------- Outline ----------
@@ -1190,6 +1398,26 @@ if not a.nooutline:
             dropped = [c for c in cnts if c is not mx and at_edge(c)]
             if dropped:
                 cnts = [c for c in cnts if c is mx or not at_edge(c)]; report["outline_dropped_edge_shapes"] = len(dropped)
+            # straight walls stay straight: marks drawn against a wall in the outline weight (BOT1032 embossed
+            # graduation scale and logo) left small jogs. A point moves onto the line only when the contour on
+            # both sides of it (16-60 px away) lies within 1.5 px of one straight line (80% of it: other bumps) and the point is 1.5-10 px
+            # off it: a bump on a truly straight wall. Curves, corners and threads fail the flank test.
+            def straighten(c, W_=60, C_=15):
+                pts = c[:, 0, :].astype(float); n = len(pts)
+                if n < 4 * W_: return c
+                out_ = pts.copy(); idx = np.arange(-W_, W_ + 1); fl = np.abs(idx) > C_
+                for i in range(n):
+                    nb = pts[(i + idx) % n]; f_ = nb[fl]; m_ = np.median(f_, 0)
+                    u, sv, vt = np.linalg.svd(f_ - m_, full_matrices=False); nrm = vt[1]
+                    inl = np.abs((f_ - m_) @ nrm) < 1.5
+                    if inl.sum() < 0.5 * len(f_): continue
+                    f2 = f_[inl]; m_ = f2.mean(0)                  # refit on the points on the line
+                    u, sv, vt = np.linalg.svd(f2 - m_, full_matrices=False); nrm = vt[1]
+                    if (np.abs((f_ - m_) @ nrm) < 1.5).mean() < 0.8: continue   # other bumps may sit in the flanks
+                    r_ = (pts[i] - m_) @ nrm
+                    if 1.5 <= abs(r_) < 10: out_[i] = pts[i] - r_ * nrm
+                return np.round(out_).astype(np.int32).reshape(-1, 1, 2)
+            cnts = [straighten(c_) for c_ in cnts]
             canvas = np.full_like(g, 255)
             cv2.drawContours(canvas, cnts, -1, 0, thickness=6, lineType=cv2.LINE_AA)
             ys, xs = np.where(canvas < 128); mg = 40

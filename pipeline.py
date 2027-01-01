@@ -53,6 +53,12 @@ FRONT VIEW image
   seal ID); not the sideways side view (only OAD/OAH) and not the top view. Aptar tube tops:
   Section A-A on page 1 (with H2); remove the small orifice-plug view and its dimension, the
   orifice circles, the title and the revision table.
+- Beverage can ends / can lids (round end with a pull tab, e.g. Crown SuperEnd, "Beverage Can
+  Ends"): the TOP VIEW of the end (the circle with the tab) is the front view, NOT the curl /
+  countersink cross-section (EB, ED, EL, HK, FV), even though the section carries the dimensions
+  (user decision, 31 Dec 2026). Keep the WHOLE outer circle with margin on every side (on Crown
+  sheets the circle's bottom sits just above the section's "ED" label: include the bottom of the
+  circle, remove the "ED" / "EB" labels and the ED dimension line).
 - Pumps and sprayers: the assembled side view including the dip tube.
 - Orientation of caps/closures: as the part sits on the bottle: top panel / dispensing tip /
   nozzle at the TOP, open threaded skirt at the BOTTOM. Containers: opening at the top.
@@ -86,6 +92,7 @@ OUTLINE image
 - Only the outer edge (silhouette) of the same view; no dimensions, no text, no inner lines.
 - Threads may be a straight wall; small details simplified. Handles are part of the outer edge.
 - Pumps and sprayers include the dip tube. Closures: outer silhouette of the cross-section.
+  Can ends: the outer circle of the top view.
 - Symmetric parts may be traced on one half and mirrored.
 """
 SYSTEM = [{"type": "text", "text": RULES, "cache_control": {"type": "ephemeral"}}]   # cached
@@ -547,6 +554,7 @@ def process(pdf, out, reuse_dirs):
         if fixes["darken"]: pf += ["--darken", fixes["darken"]]
         run(HERE / "postfix.py", front, *pf)
 
+    widened = {}; widened_now = False                    # page side -> times the box was widened there
     def stale_boxes():
         # the crop changed: boxes given as % of the old image would land elsewhere (Holiday cube jar:
         # a round-2 artwork box, applied after round 3 widened the crop, missed the tree)
@@ -590,26 +598,38 @@ def process(pdf, out, reuse_dirs):
                 opts["box"] = list(c["box"]); strip.update(probes=[], white=[]); stale_boxes()
                 if strokes: add_strip(plan_strip(pdf, c, opts))
                 continue
+            widened_now = False
             if v.get("cut_off"):                                 # widen the box instead of blanking
                 x0, y0, x1, y1 = opts["box"]; g = 25
                 sides = {pdf_side(s, opts["rot"]) for s in v["cut_off"]}   # image side -> page side
-                opts["box"] = [x0 - g * ("left" in sides), y0 - g * ("top" in sides),
-                               x1 + g * ("right" in sides), y1 + g * ("bottom" in sides)]
-                rebuild = True
+                # a review that keeps saying "cut off right" because of a callout running off the sheet
+                # (Holiday cube jars) used every round widening, and its artwork boxes were never applied:
+                # with clean-up asked too, a side is widened once; otherwise up to 3 times
+                has_fix = bool(v.get("artwork_boxes") or v.get("erase_rects") or v.get("erase_lines"))
+                cap = 1 if has_fix else 3       # a review that also asks for clean-up gets its clean-up
+                sides = {s_ for s_ in sides if widened.get(s_, 0) < cap}
+                for s_ in sides: widened[s_] = widened.get(s_, 0) + 1
+                if sides:
+                    opts["box"] = [x0 - g * ("left" in sides), y0 - g * ("top" in sides),
+                                   x1 + g * ("right" in sides), y1 + g * ("bottom" in sides)]
+                    rebuild = True; widened_now = True
+                else:
+                    step("front view: that side was already widened - applying the review's other fixes instead")
             if v.get("lost_values") and (not opts["keepall"] or c.get("white")):
                 opts["keepall"] = True; rebuild = True           # 0/1/17-type cases: values filtered out
                 c["white"] = []                                  # ...or hidden under a blanking box
             if v.get("wrong_orientation"):
                 opts["rot"] = (opts["rot"] + v["wrong_orientation"]) % 360; rebuild = True
             if rebuild:                                          # geometry changed: old % boxes are stale
-                if v.get("cut_off") or v.get("wrong_orientation"): stale_boxes()
+                if widened_now or v.get("wrong_orientation"): stale_boxes()
                 continue
             take_fixes(v)
         else:
             rep["needs_human"] = "front view"; step("front view: still not clean after 4 rounds -> marked NEEDS REVIEW")
             # the 4th review's answers were never used: apply them in one last build (not reviewed again).
             # Only when that review did not ask for a new crop, a wider box or another orientation.
-            geo = v.get("wrong_crop") or v.get("extra_views") or v.get("cut_off") or v.get("wrong_orientation")
+            cut_left = {pdf_side(s_, opts["rot"]) for s_ in (v.get("cut_off") or [])} - {k_ for k_, n_ in widened.items() if n_ >= 1}
+            geo = v.get("wrong_crop") or v.get("extra_views") or cut_left or v.get("wrong_orientation") or widened_now
             if not geo and take_fixes(v):
                 step("front view: applying the last review's fixes in a final build"); build()
                 rep["final_fixes_applied"] = True

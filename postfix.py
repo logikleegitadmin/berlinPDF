@@ -35,6 +35,7 @@ lw = max(6, int(max(H, W) / 250))
 for x0, y0, x1, y1 in boxes(a.lines):
     cv2.line(im, (int(x0 * W), int(y0 * H)), (int(x1 * W), int(y1 * H)), (255, 255, 255), lw)
 
+ART_DROP = np.zeros((H, W), bool)
 if a.art:
     # decoration artwork drawn inside the part (holiday jars): clear each box, but keep long straight
     # horizontal/vertical lines running through it (the part outline or label panel, if the box
@@ -79,11 +80,40 @@ if a.art:
         if wide_h.any(): keep |= _centre(cv2.dilate(wide_h, np.ones((11, 1), np.uint8)) & hl, 1) > 0
         # a kept line must run on to the box edge: the part's wall / panel line passes through the box,
         # the artwork's own straight lines (the tree's trunk and centre line) end inside it
-        n_k, lab_k, st_k, _ = cv2.connectedComponentsWithStats(keep.astype(np.uint8), connectivity=8)
+        # Horizontal and vertical lines are tested on their own: a tick or embossed mark joined to the wall
+        # touched the box edge only through the wall (BOT1032: graduation ticks along the walls stayed)
+        _hm = cv2.dilate(cv2.morphologyEx(sub, cv2.MORPH_OPEN, np.ones((1, lh), np.uint8)) | hl, np.ones((3, 3), np.uint8)) > 0
+        _vm = cv2.dilate(cv2.morphologyEx(sub, cv2.MORPH_OPEN, np.ones((lv, 1), np.uint8)) | vl, np.ones((3, 3), np.uint8)) > 0
+        _kh = keep & _hm & ~_vm
         bh, bw = keep.shape; m_ = 4
-        for j in range(1, n_k):
-            x_, y_, w_, h_, _ = st_k[j]
-            if not (x_ <= m_ or y_ <= m_ or x_ + w_ >= bw - m_ or y_ + h_ >= bh - m_): keep[lab_k == j] = False
+        out_k = np.zeros_like(keep)
+        for part_ in (_kh, keep & ~_kh):
+            n_k, lab_k, st_k, _ = cv2.connectedComponentsWithStats(part_.astype(np.uint8), connectivity=8)
+            for j in range(1, n_k):
+                x_, y_, w_, h_, _ = st_k[j]
+                if x_ <= m_ or y_ <= m_ or x_ + w_ >= bw - m_ or y_ + h_ >= bh - m_: out_k |= lab_k == j
+        keep = out_k
+        # a straight wall running through the box: strokes hugging it (a logo drawn against the wall, BOT1032
+        # right side) are not the wall - keep only the wall's own width along a fitted straight line
+        n_v, lab_v, st_v, _ = cv2.connectedComponentsWithStats(vl.astype(np.uint8), connectivity=8)
+        for j in range(1, n_v):
+            if st_v[j, 3] < 0.6 * bh: continue
+            ys_, xs_ = np.nonzero(lab_v == j)
+            A_ = np.polyfit(ys_, xs_, 1)
+            res = xs_ - np.polyval(A_, ys_)
+            if np.abs(res).max() > 6: A_ = np.polyfit(ys_[np.abs(res) < 4], xs_[np.abs(res) < 4], 1) if (np.abs(res) < 4).sum() > 10 else A_
+            rows = np.arange(bh); cx = np.polyval(A_, rows)
+            yy, xx = np.nonzero(keep & ~_kh)
+            # the wall's width as kept (the raw band also holds the marks merged with it)
+            near_ = np.abs(xx - cx[yy]) <= 15
+            wid = np.median(np.bincount(yy[near_], minlength=bh)[np.unique(yy[near_])]) if near_.any() else 3
+            hw = max(2.0, wid / 2 + 1.5)
+            d_ = np.abs(xx - cx[yy])
+            drop = (d_ > hw) & (d_ <= hw + 12)
+            keep[yy[drop], xx[drop]] = False
+            # ...and the part-edge restore below must not bring that zone back either
+            gx = np.arange(bw)[None, :]; dz = np.abs(gx - cx[:, None])
+            ART_DROP[Y0:Y0 + bh, X0:X0 + bw] |= (dz > hw) & (dz <= hw + 12)
         region = im[Y0:Y1, X0:X1]; region[~keep] = 255
 
 # an erase on a shaded render (B2581F: grey glass jar) left white holes: where the area around a
@@ -124,6 +154,14 @@ if a.art and KEEP.any():
         x0, y0, x1, y1 = max(0, x0 - 0.02), max(0, y0 - 0.02), min(1, x1 + 0.02), min(1, y1 + 0.02)
         if kx_.min() >= x0 * W and kx_.max() <= x1 * W and ky_.min() >= y0 * H and ky_.max() <= y1 * H:
             KEEP = np.zeros_like(KEEP); print("part edge found was the artwork: not restored"); break
+# part-line mask from make2.py (sheets drawn in one line weight, 296893): the joined chains of the part
+import tempfile, hashlib
+_kp = os.path.join(tempfile.gettempdir(), "fvkeep_" + hashlib.md5(os.path.abspath(a.img).encode()).hexdigest() + ".png")
+if os.path.exists(_kp):
+    _vm = cv2.imread(_kp, cv2.IMREAD_GRAYSCALE)
+    if _vm is not None and _vm.shape == KEEP.shape:
+        KEEP = KEEP | ((_vm > 127) & (cv2.cvtColor(before, cv2.COLOR_BGR2GRAY) < 200))
+KEEP = KEEP & ~ART_DROP
 im[KEEP] = before[KEEP]                              # undo any erase on the part outline
 
 if a.autodecolor and not a.decolor:
@@ -174,6 +212,16 @@ def dimension_colour_mask(img):
 
 if a.decolor:
     DIMCOL = dimension_colour_mask(im); before_dc = im.copy()   # restored after colour removal
+    # a coloured render (solid colour areas) stays even when colour removal was asked for: only its
+    # solid areas are restored, thin coloured marks (rings, stamps, centre lines) still go
+    # (PF-0011: a review's "coloured marks" whitened patches of the blue preform)
+    _sat = im.max(2).astype(int) - im.min(2).astype(int); _col = (_sat > 25).astype(np.uint8)
+    _k = max(15, int(min(H, W) * 0.012)) | 1
+    _solid = cv2.morphologyEx(_col, cv2.MORPH_OPEN, np.ones((_k, _k), np.uint8))
+    if _solid.mean() > 0.015:
+        _sm = cv2.dilate(_solid, np.ones((7, 7), np.uint8)) > 0
+        DIMCOL = (DIMCOL | _sm) if DIMCOL is not None else _sm
+        print(f"coloured render ({_solid.mean():.1%} solid colour): its colour is kept")
     # white lines drawn on a dark coloured fill (navy neck-detail disks): turn them black first,
     # otherwise they vanish when the fill is whitened
     sat0 = im.max(2).astype(int) - im.min(2).astype(int)

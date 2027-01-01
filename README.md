@@ -591,3 +591,63 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
   (a bold black tree on a pale jar was taken for the part). Straight lines kept inside an artwork box must reach
   the box edge (the part's walls pass through; the artwork's own trunk / centre lines end inside).
 - Checks: BOT1032 wall and taper intact (graduation ticks fewer); B2581F and Thanksgiving jar identical.
+
+### Coloured render kept under forced colour removal (PF-0011 preform)
+- A review answered "coloured marks", which turns on `--decolor`; the solid-colour check only guarded
+  `--autodecolor`, so the blue shaded preform was broken into white patches. With `--decolor` too, solid colour
+  areas (surviving a ~15 px opening, >1.5% of the image) are restored after colour removal; thin coloured marks
+  still go. Line drawings with coloured marks: identical.
+
+### Coloured dimension lines removed as a "brand callout" (71-0027F PZ-300)
+- `brand_callout_paths` took a filled path as a big coloured callout fill by its bounding box; on this sheet
+  one path holds ~50 blue arrowheads spread over the page (bbox 735,000 pt2, filled 336 pt2), so every blue
+  stroke near the crop - all dimension lines and arrows - was whitened, leaving floating values. A callout fill
+  now needs one closed piece of >=400 pt2 (`largest_piece_area`). Also restores the blue / green dimension
+  lines on two earlier test drawings (t1 10.256 bottle, 45862-8 16oz Additive).
+- `orphan_arrows` now checks each closed piece of a filled path, so arrowheads grouped in one path are found
+  (the R.540 / R.250 radius leaders here).
+- Regression: 19 other test crops identical.
+
+### Review rounds spent widening the crop (Holiday cube jars: cross, Thanksgiving)
+- Every review said "cut off right" (the inserts callout runs off the sheet); each round widened the box,
+  cleared the % boxes, and the artwork was never cleared (nor in the final build, as that review also said
+  cut off). Now: when the review also gives artwork / erase boxes, a side is widened only the first time
+  it is reported; after that its clean-up is applied. Without clean-up a side can be widened up to 3 times.
+  The final build is skipped only if the last review itself changed the crop.
+- Simulated with the reports' answers: both jars come out clean.
+
+### Dash-dot oval in several arcs (200S38PET)
+- The neck oval was drawn dash-dot but as three separate arcs; `phantom_ellipses` only took one closed path.
+  Dash-dot paths that are not straight are now joined when their ends meet (within 3 pt) and the group is
+  tested as one ellipse (>=30 of 36 angle bins). Regression: 21 test crops identical.
+
+### 296893: finish corners and shoulder cut on sheets drawn in one line weight
+- Every line on this sheet has the same weight, so there was no "heavy" outline weight to protect. The R1 leader probe deleted the finish's top-left corner arc, and the review's white-out boxes ("stray fragment near the finish") then cut the finish and the shoulder. The image-based part edge in postfix.py also missed the narrow finish.
+- make2.py `heavy_mask()` for one-weight sheets: draws the page's original lines (before any removal; centre lines and arrowed leader/dimension lines left out) and keeps the line pixels with the open sheet on one side and an enclosed area of at least ~8x8 pt on the other, which is the part outline. White boxes and word paint-overs never erase those pixels.
+- The mask is saved to the temp folder (`fvkeep_<hash>.png`, matched to the image path, same trim and rotation). postfix.py adds it to the pixels it never erases, so review erase boxes and lines can't cut the outline either.
+- Strip probes: a removed piece that lies on that outline is drawn back (`on_outline`), except a straight line running through the probe's centre (`aimed_at`), since that is the leader the probe was put on.
+- Fixed along the way: straight lines have an empty rect, and `Rect.intersects` never matched them.
+- The 21 regression crops are unchanged. Builds on one-weight sheets take about 3 s longer.
+
+### BOT1032: leftover wall ticks, cut shoulder taper, wobbly outline
+- The 15:41 run used pipeline.py from before the "apply the 4th review's fixes" update, so review 3's erase lines were never applied. Even with them applied, the stubs stayed (below).
+- postfix.py `--art`: horizontal and vertical lines must each reach the box edge on their own. Graduation ticks joined to the wall had passed through the wall.
+- postfix.py `--art`: where a straight wall runs through an art box (fitted line), strokes hugging it (within 12 px) are removed. The part-edge restore is kept off that zone too (`ART_DROP`). Wall width is measured from the kept line, not the raw band.
+- make2.py `outline_mask()` (from 296893) is now used for every vector sheet and saved for postfix:
+  - Arrowed dimension lines are left out. On BOT1032 the 9.790 dimension line had closed an area against the bottle, so postfix's own part edge ran along the dimension line and an art box cut the left shoulder taper.
+  - The reach across lines scales with the widest line.
+  - Gaps where marks sit on the wall are bridged with line-shaped closings at 12 angles (15 pt long, at 1/3 scale), on stroke or fill ink.
+  - Straight lines with an empty rect are no longer skipped.
+- make2.py vector outline `straighten()`: on a truly straight wall (80% of the contour 16-60 px on either side within 1.5 px of one line), points off it by 1.5-10 px go onto the line. This removes the jogs left by marks drawn against the wall. Curves, corners and threads are untouched.
+- Checks: the 21 regression front views are identical. The 6 art cases (holiday jars, PF-0011, sprayer) are identical or within a few pixels. The outline regression shows changes of at most 128 px with no visible change. Builds take about 1-3 s longer.
+
+### Sheet frame drawn as one rectangle (296893 top line, G2154 right line)
+- `sheet_lines()` now also tests the four edges of rectangle (`re`) items. 296893's frame is a single rectangle whose top edge sits 2.4 pt inside the widened crop; G2154's inner frame edge runs down the right side.
+- `whiten_segments()` draws a rectangle with a removed edge as its remaining edges only (before, the whole rectangle went into the protection mask and kept its own edge).
+- The 21 regression crops are identical; BOT1032 is identical.
+
+### Beverage can ends: top view instead of the curl cross-section (Crown CPS-202-A1 / B11904600)
+- pipeline.py RULES: for beverage can ends / can lids (round end with a pull tab), the front view is the top view (circle with the tab), not the curl / countersink section (EB, ED, EL, HK, FV), even though the section carries the dimensions (user decision, 31 Dec 2026). The outline is the outer circle of the top view.
+- make2.py `raster_detail_circle`: a circle with a second full ring around the same centre is the part itself (the can end's concentric rings), so it is not removed as a detail callout. Before, it erased part of the can end's inner rings.
+- Checked by simulation on the Crown sheet (both views are one raster image): the front view is intact and the raster outline is a clean circle. The 21 regression crops, including the scanned detail-circle cases, are identical.
+- Can end rule extended: keep the whole outer circle with margin; on Crown sheets the circle's bottom sits just above the section's "ED" label, so the crop must include it and the "ED" / "EB" labels and the ED dimension line are removed. (My first simulation cut the bottom of the circle because its box ended at 208 pt; the circle ends at 210.3 pt.)
