@@ -656,3 +656,8 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
 - make2.py `sheet_lines()` / `whiten_segments()`: sheet frames drawn as a quad (`qu`) are handled like rectangles. `axis_quad()` accepts an axis-aligned quad in any corner order: this frame lists its corners transposed, so `Quad.is_rectangular` is False.
 - spec_sheet.py table: wrapped cells are centred by the lines they really take (`n_lines`, measured at the size used), not by a character count. "Controlled Dosage Capable" (25 characters, one line) was lifted 4 pt above its value. Multi-line values are sized first, then centred (Material(s) 3 lines: centre within 0.2 pt of its label).
 - The 21 regression crops are identical; 296893 and G2154 are unchanged.
+
+### C-4505 (AMCOR): vector watermark not removed
+- The huge "AMCOR" watermark is filled vector shapes in 0.94 grey painted under the drawing (the "C" and ring are many thin slices). None of the existing watermark steps (scan tone, Acrobat /Watermark form objects) covers that.
+- make2.py: pale neutral fills (grey 0.80-0.985) are grouped by tone. A tone with 3+ shapes covering at least 100 x 100 pt is a watermark. Its pale pixels (>= 200) go white in the render; the drawing's dark lines on top stay whole. Reported as `vector_watermark`.
+- The 21 regression crops and the 6 art cases (holiday jars, PF-0011, sprayer, BOT1032) are identical.

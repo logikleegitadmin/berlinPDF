@@ -1239,6 +1239,40 @@ grid = background_grid(p, cl)
 report["grid_lines"] = len(grid)
 pix = p.get_pixmap(dpi=DPI, clip=clip, annots=False)   # stamps, sticky notes, ink marks are not the drawing
 img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+# Vector watermark (C-4505 AMCOR: huge "AMC" letters filled in 0.94 grey under the drawing): large pale
+# neutral fills. Their pale pixels go white; the drawing's dark lines on top stay.
+try:
+    # grouped by tone: the logo's rings come as many thin slices, so the test is how much one tone covers
+    _tones = collections.defaultdict(list)
+    for d in p.get_drawings():
+        f_ = d.get("fill")
+        if d["type"] != "f" or not f_ or len(f_) != 3 or min(f_) < 0.8 or max(f_) > 0.985 or max(f_) - min(f_) > 0.05: continue
+        _tones[tuple(round(x, 2) for x in f_)].append(d)
+    _wm = []
+    for tone_, ds_ in _tones.items():
+        u_ = fitz.Rect(ds_[0]["rect"])
+        for d in ds_: u_ |= d["rect"]
+        if len(ds_) >= 3 and min(u_.width, u_.height) >= 100:
+            _wm += [d for d in ds_ if d["rect"].intersects(cl)]
+    if _wm:
+        wq = fitz.open().new_page(width=p.mediabox.width, height=p.mediabox.height); ws_ = wq.new_shape()
+        for d in _wm:
+            for it in d["items"]:
+                if it[0] == "l": ws_.draw_line(it[1], it[2])
+                elif it[0] == "c": ws_.draw_bezier(it[1], it[2], it[3], it[4])
+                elif it[0] == "re": ws_.draw_rect(it[1])
+                elif it[0] == "qu": ws_.draw_quad(it[1])
+            ws_.finish(fill=(0, 0, 0), color=None, even_odd=bool(d.get("even_odd")), closePath=True)
+        ws_.commit(); wq.set_rotation(p.rotation)
+        wp_ = wq.get_pixmap(dpi=DPI, clip=clip, colorspace=fitz.csGRAY)
+        wmask = np.frombuffer(wp_.samples, np.uint8).reshape(wp_.height, wp_.width) < 128
+        wmask = cv2.dilate(wmask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        arr_ = np.asarray(img).copy(); h_, w_ = min(arr_.shape[0], wmask.shape[0]), min(arr_.shape[1], wmask.shape[1])
+        g_ = arr_[:h_, :w_].min(2); sel = wmask[:h_, :w_] & (g_ >= 200)
+        arr_[:h_, :w_][sel] = 255; img = Image.fromarray(arr_)
+        report["vector_watermark"] = {"paths": len(_wm), "px": int(sel.sum())}
+except Exception as e_:
+    report["vector_watermark_error"] = str(e_)[:200]
 if csegs: img = whiten_segments(p, img, csegs)
 _bc = brand_callout_paths(p, cl)
 if _bc:
