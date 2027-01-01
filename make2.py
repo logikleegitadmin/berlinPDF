@@ -782,6 +782,12 @@ def orphan_arrows(page, cl, blanks, extra=()):
             segs += [(vs[i], vs[i + 1]) for i in range(len(vs) - 1)] + [(v, fitz.Point(cx, cy)) for v in vs] + chain
     return segs
 
+def axis_quad(q, tol=0.5):
+    """An axis-aligned rectangle drawn as a quad, whatever order its corners come in (the CM-02LB1 frame
+    lists them transposed, so Quad.is_rectangular says no)."""
+    r = q.rect; cs = [r.tl, r.tr, r.bl, r.br]
+    return all(min(abs(c - v) for c in cs) <= tol for v in (q.ul, q.ur, q.ll, q.lr))
+
 def sheet_lines(page, cl):
     """Straight solid lines that run right through the crop from edge to edge (both ends beyond it on
     the long axis): the drawing sheet's border or zone lines (8MR24410: x=18 from y 27 to 774). The part's
@@ -792,8 +798,11 @@ def sheet_lines(page, cl):
         pieces = []
         for it in d["items"]:
             if it[0] == "l": pieces.append((it[1], it[2]))
-            elif it[0] == "re":      # a frame drawn as one rectangle (296893: top edge 2.4 pt inside the crop)
-                r_ = it[1]; pieces += [(r_.tl, r_.tr), (r_.tr, r_.br), (r_.br, r_.bl), (r_.bl, r_.tl)]
+            elif it[0] in ("re", "qu"):   # a frame drawn as one rectangle (296893: top edge 2.4 pt inside the
+                # crop) or one quad (CM-02LB1 pump sheet: bottom edge under the pump)
+                r_ = it[1] if it[0] == "re" else it[1].rect
+                if it[0] == "qu" and not axis_quad(it[1]): continue
+                pieces += [(r_.tl, r_.tr), (r_.tr, r_.br), (r_.br, r_.bl), (r_.bl, r_.tl)]
         for p0, p1 in pieces:
             if abs(p0.x - p1.x) < 0.3 and cl.x0 < p0.x < cl.x1 and min(p0.y, p1.y) < cl.y0 - 1 and max(p0.y, p1.y) > cl.y1 + 1:
                 segs.append((p0, p1))
@@ -1099,8 +1108,8 @@ def whiten_segments(page, img, segs, width_px=7):
             elif it[0] == "c":
                 if key(it[1], it[4]) in kill_keys: continue
                 sh.draw_bezier(it[1], it[2], it[3], it[4]); drew = True
-            elif it[0] == "re":
-                r_ = it[1]; ed = [(r_.tl, r_.tr), (r_.tr, r_.br), (r_.br, r_.bl), (r_.bl, r_.tl)]
+            elif it[0] == "re" or (it[0] == "qu" and axis_quad(it[1])):
+                r_ = it[1] if it[0] == "re" else it[1].rect; ed = [(r_.tl, r_.tr), (r_.tr, r_.br), (r_.br, r_.bl), (r_.bl, r_.tl)]
                 if any(key(e0, e1) in kill_keys for e0, e1 in ed):     # a frame edge going (sheet_lines)
                     for e0, e1 in ed:
                         if key(e0, e1) not in kill_keys: sh.draw_line(e0, e1)

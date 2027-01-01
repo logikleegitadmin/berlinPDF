@@ -651,3 +651,8 @@ uploads the spec-sheet PDF, the outline SVG and `result.json` to Azure Blob. See
 - make2.py `raster_detail_circle`: a circle with a second full ring around the same centre is the part itself (the can end's concentric rings), so it is not removed as a detail callout. Before, it erased part of the can end's inner rings.
 - Checked by simulation on the Crown sheet (both views are one raster image): the front view is intact and the raster outline is a clean circle. The 21 regression crops, including the scanned detail-circle cases, are identical.
 - Can end rule extended: keep the whole outer circle with margin; on Crown sheets the circle's bottom sits just above the section's "ED" label, so the crop must include it and the "ED" / "EB" labels and the ED dimension line are removed. (My first simulation cut the bottom of the circle because its box ended at 208 pt; the circle ends at 210.3 pt.)
+
+### CM-02LB1 pump (B11834900): frame line under the pump, table row off centre
+- make2.py `sheet_lines()` / `whiten_segments()`: sheet frames drawn as a quad (`qu`) are handled like rectangles. `axis_quad()` accepts an axis-aligned quad in any corner order: this frame lists its corners transposed, so `Quad.is_rectangular` is False.
+- spec_sheet.py table: wrapped cells are centred by the lines they really take (`n_lines`, measured at the size used), not by a character count. "Controlled Dosage Capable" (25 characters, one line) was lifted 4 pt above its value. Multi-line values are sized first, then centred (Material(s) 3 lines: centre within 0.2 pt of its label).
+- The 21 regression crops are identical; 296893 and G2154 are unchanged.

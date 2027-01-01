@@ -186,12 +186,25 @@ def make_sheet(front_jpg, out_pdf, legal_texts=(), title=TITLE, header=HEADER_RO
     p.draw_line(fitz.Point(tx0, top + head_h), fitz.Point(W - M, top + head_h), color=GREY_LINE, width=BORDER_W)
     lab_x, val_x = tx0 + 9, tx0 + 104
 
+    def n_lines(text, font, size, width):
+        """Lines the text wraps to in a box this wide (measured, not guessed from its length: 'Controlled
+        Dosage Capable' is 25 characters but fits on one line and was lifted off centre)."""
+        n, cur = 0, ""
+        for para in str(text).split("\n"):
+            n += 1; cur = ""
+            for w in para.split():
+                t = (cur + " " + w).strip()
+                if cur and fitz.get_text_length(t, fontname=font, fontsize=size) > width: n += 1; cur = w
+                else: cur = t
+        return max(n, 1)
+
     def cell(y0, k, v, font):
         cell_y = y0 + (row_h - 9) / 2
-        fit_text(p, fitz.Rect(lab_x, cell_y - (4 if len(str(k)) > 24 else 0), val_x - 4, y0 + row_h), str(k),
-                 font, 7, (0, 0, 0), min_size=5)                  # labels come from configuration
-        fit_text(p, fitz.Rect(val_x, cell_y - (4 if len(str(v)) > 22 else 0), W - M - 6, y0 + row_h), str(v),
-                 font, 7, (0, 0, 0), min_size=5)
+        for txt, x0_, x1_ in ((k, lab_x, val_x - 4), (v, val_x, W - M - 6)):    # labels come from configuration
+            sz = 7.0                                                             # largest size whose lines fit the row
+            while sz > 5 and n_lines(txt, font, sz, x1_ - x0_ - 2) * sz * 1.2 > row_h + 2: sz -= 0.25
+            lift = (n_lines(txt, font, sz, x1_ - x0_ - 2) - 1) * sz * 1.2 / 2    # centre wrapped text on the row
+            fit_text(p, fitz.Rect(x0_, cell_y - lift, x1_, y0 + row_h), str(txt), font, sz, (0, 0, 0), min_size=5)
 
     cell(top, header[0], header[1], "hebo")
     for i, (k, v) in enumerate(fields):
